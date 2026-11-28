@@ -50,7 +50,8 @@ const _useEpianoWorklet = new URLSearchParams(window.location.search).get('node'
 // Twin amp preset / AMP CHAIN dev sliders removed 2026-04-13 (Phase 0.3a):
 // Twin was frozen and caused repeated routing bugs. Preset definition and
 // worklet DSP remain for now but are unreachable from the UI.
-const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)(
+  window.audioCoreConfig.sampleRate ? { sampleRate: window.audioCoreConfig.sampleRate } : undefined);
 
 // --- Master bus (final merge point) ---
 // masterBus is a pass-through GainNode (gain=1.0) that acts as the single

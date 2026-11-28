@@ -1,0 +1,710 @@
+import assert from 'node:assert/strict';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
+import { ReedEpDSP, jfetChannelResistance, Phase90Phaser, Ce1Chorus, Dbx160Compressor, ReedEpOutputEq } from '../../reed-ep-dsp.js';
+import { readWav, hpf318 } from '../spring-alt/audioutil.mjs';
+import { convolveSame } from '../spring-alt/fft.mjs';
+
+// Spring LUT kernels (canonical WAV form).
+const lutDir = join(dirname(fileURLToPath(import.meta.url)),
+  '..', '..', '..', '..', 'build', 'wurli-spring-alt', 'lut');
+const springKernels = ['030', '050', '085'].map(tag =>
+  readWav(join(lutDir, `kernel_decay${tag}.wav`)).samples);
+
+// Cabinet IR kernel (canonical WAV form).
+const cabinetKernel = readWav(join(dirname(fileURLToPath(import.meta.url)),
+  '..', '..', '..', '..', 'build', 'wurli-speaker', 'lut', 'cabinet_ir.wav')).samples;
+
+const on = (midi, id, velocity = 120) => ({ type: 'on', midi, id, velocity });
+const off = id => ({ type: 'off', id });
+const dsp = new ReedEpDSP();
+const out = new Float32Array(128);
+dsp.event(on(32, 1));
+dsp.event(on(97, 2));
+dsp.render(out);
+assert(out.every(x => x === 0));
+dsp.event(on(60, 3));
+dsp.render(out, 12);
+assert(out.slice(0, 13).every(x => x === 0));
+assert(out[13] > 0);
+const v = dsp.voices.find(v => v.id === 3);
+dsp.event({ type: 'sustain', value: 64 });
+dsp.event(off(3));
+assert.equal(v.d, v.k.hold);
+dsp.event({ type: 'sustain', value: 63 });
+assert.equal(v.d, v.k.release);
+dsp.event(on(60, 4));
+const latest = dsp.voices.find(v => v.id === 4);
+dsp.event(off(3));
+assert(!latest.up);
+assert(dsp.tails.some(t => t.active));
+dsp.render(out, 0, 96);
+assert(!dsp.tails.some(t => t.active));
+dsp.event({ type: 'panic' });
+dsp.render(out);
+assert(out.every(x => x === 0));
+assert(!dsp.pedal);
+
+for (let i = 0; i < 32; i++) dsp.event(on(33+i, 10+i, i === 0 ? 20 : 120));
+dsp.event(off(16));
+dsp.event(on(75, 50));
+assert(!dsp.voices.some(v => v.active && v.id === 16));
+dsp.event(on(76, 51));
+assert(!dsp.voices.some(v => v.active && v.id === 10));
+
+// Exact agreement independent of renderer block boundaries.
+const a = new ReedEpDSP(), b = new ReedEpDSP();
+const x = new Float32Array(1024), y = new Float32Array(x.length);
+a.event(on(84, 1));
+b.event(on(84, 1));
+a.render(x);
+for (let i = 0; i < y.length; i += 128) b.render(y,i,i+128);
+assert.deepEqual(x,y);
+
+for (const n of [16,32]) {
+  dsp.event({ type: 'panic' });
+  const times = [];
+  let id = 0;
+  for (let block = -250; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      dsp.event({ type: 'panic' });
+      dsp.event({ type: 'sustain', value: 127 });
+      for (let i = 0; i < n; i++) dsp.event(on(33+i, ++id));
+    } else if (block % 4 === 0) {
+      dsp.event(off(id));
+      dsp.event(on(33 + (n === 16 || block % 8 === 0 ? 0 : n + (block >> 3) % 2), ++id));
+    }
+    dsp.render(out);
+    if (block >= 0) times.push(performance.now()-start);
+    assert(out.every(Number.isFinite));
+  }
+  times.sort((a,b) => a-b);
+  console.log(JSON.stringify({ targetVoices:n, block:128, blocks:times.length, p99_ms:times[Math.ceil(times.length*.99)-1],
+    max_ms:times.at(-1), deadlineMisses:times.filter(t=>t>128/48).length }));
+}
+console.log('DSP assertions passed');
+
+const runtime = new ReedEpDSP();
+const table = runtime.pickup;
+runtime.event({ type: 'params', params: { level: 0.2, decay: 2, release: 0.5 } });
+assert.equal(runtime.pickup, table);
+runtime.event(on(60, 1));
+const live = runtime.voices.find(v => v.active);
+assert.equal(live.d, live.k.hold);
+runtime.event({ type: 'params', params: { decay: 0.5, bark: 1.3, pickupPos: -0.1 } });
+assert.equal(live.d, live.k.hold);
+assert.notEqual(runtime.pickup, table);
+assert.equal(runtime.pickup.length, 2049);
+const updated = runtime.pickup;
+runtime.setParams({ bark: 1.3, pickupPos: -0.1, level: NaN });
+assert.equal(runtime.pickup, updated);
+assert.equal(runtime.params.level, 0.2);
+
+for (const tremoloMode of ['simple', 'optical']) for (const tremoloFreq of [1, 8]) {
+  const instrument = new ReedEpDSP({ params: {
+    tremoloOn: true, tremoloMode, tremoloFreq, tremoloDepth: 1, speaker: true,
+  } });
+  const times = [];
+  let id = 0, peak = 0;
+  for (let block = -250; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      instrument.event({ type: 'panic' });
+      instrument.event({ type: 'sustain', value: 127 });
+      for (let i = 0; i < 32; i++) instrument.event(on(33 + i, ++id));
+    } else if (block % 4 === 0) {
+      instrument.event(off(id));
+      instrument.event(on(33 + (block % 8 === 0 ? 0 : 32 + (block >> 3) % 2), ++id));
+    }
+    instrument.render(out);
+    if (block >= 0) times.push(performance.now() - start);
+    for (const x of out) { assert(Number.isFinite(x)); peak = Math.max(peak, Math.abs(x)); }
+  }
+  instrument.event({ type: 'panic' });
+  assert.equal(instrument.tremolo.phase, 0);
+  assert.equal(instrument.tremolo.photocell.free, 0);
+  assert.equal(instrument.tremolo.photocell.trapped, 0);
+  for (let i = 0; i < 10; i++) {
+    instrument.render(out);
+    assert(out.every(x => x === 0));
+  }
+  assert(peak > 0.01 && peak < 8);
+  times.sort((a, b) => a - b);
+  const p99_ms = times[Math.ceil(times.length * .99) - 1];
+  assert(p99_ms <= 128 / 48, 'Tremolo DSP exceeded the p99 quantum deadline');
+  console.log(JSON.stringify({ tremoloMode, tremoloFreq, depth: 1, targetVoices: 32,
+    block: 128, blocks: times.length, peak, p99_ms, max_ms: times.at(-1),
+    deadlineMisses: times.filter(t => t > 128 / 48).length, panicSilent: true }));
+}
+
+const sweep = new ReedEpDSP().tremolo;
+let prior = 1;
+for (const [tremoloOn, tremoloMode, tremoloDepth] of [
+  [true, 'optical', 1], [true, 'simple', 1], [true, 'simple', 0.2], [false, 'simple', 1],
+]) {
+  sweep.configure({ tremoloOn, tremoloMode, tremoloDepth, tremoloFreq: 8 });
+  for (let i = 0; i < 9600; i++) {
+    const gain = sweep.tick();
+    assert(Math.abs(gain - prior) < 0.002);
+    assert(gain > 0 && Number.isFinite(gain));
+    prior = gain;
+  }
+}
+assert.equal(prior, 1);
+console.log('Runtime parameters and tremolo assertions passed');
+
+// Verify the LUT spring against direct convolution of the calibrated
+// chain: send = input / Level -> RC HPF 318 -> kernel -> 0.5 return,
+// with exactly one block (128 samples) of wet-path latency.
+{
+  const instrument = new ReedEpDSP({ springKernels });
+  const spring = instrument.spring;
+  const level = instrument.params.level;
+  assert.equal(spring.sendScale, 1 / level);
+  const pcm = Float32Array.from({ length: 48000 }, (_, i) =>
+    i < 5000 ? .2 * Math.sin(i * .13) + .05 * Math.cos(i * .03) : 0);
+  const send = hpf318(Float64Array.from(pcm, x => x / level));
+  const anchor = convolveSame(send, springKernels[1]); // decay 0.50
+  let maxDiff = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const wet = spring.tick(pcm[i]);
+    const expected = i >= 128 ? 0.5 * anchor[i - 128] : 0;
+    if (Math.abs(wet - expected) > maxDiff) maxDiff = Math.abs(wet - expected);
+  }
+  assert(maxDiff < 1e-5, 'LUT spring anchor mismatch: ' + maxDiff);
+  console.log(JSON.stringify({ lutSpringAnchor: 'decay050', maxDiff }));
+
+  // A midpoint decay interpolates the two neighbouring anchor kernels.
+  const mid = new ReedEpDSP({ springKernels, params: { reverbDecay: 0.675 } });
+  assert(Math.abs(mid.spring.weights[1] - 0.5) < 1e-12
+    && Math.abs(mid.spring.weights[2] - 0.5) < 1e-12);
+  const upper = convolveSame(send, springKernels[2]); // decay 0.85
+  let midDiff = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const wet = mid.spring.tick(pcm[i]);
+    const expected = i >= 128 ? 0.25 * (anchor[i - 128] + upper[i - 128]) : 0;
+    if (Math.abs(wet - expected) > midDiff) midDiff = Math.abs(wet - expected);
+  }
+  assert(midDiff < 1e-5, 'LUT spring interpolation mismatch: ' + midDiff);
+  console.log(JSON.stringify({ lutSpringMidpoint: 'decay0675', maxDiff: midDiff }));
+
+  // The LUT is 48 kHz only: at other rates the wet path stays silent
+  // and the render equals the reverb-off render.
+  const wetRate = new ReedEpDSP({ evaluationRate: 44100, springKernels,
+    params: { reverbOn: true } });
+  const dryRate = new ReedEpDSP({ evaluationRate: 44100 });
+  for (const d of [wetRate, dryRate]) d.event(on(60, 1));
+  const bufA = new Float32Array(4800), bufB = new Float32Array(4800);
+  wetRate.render(bufA);
+  dryRate.render(bufB);
+  assert.deepEqual(bufA, bufB);
+  console.log('LUT spring convolution, interpolation and rate assertions passed');
+}
+
+// Verify the cabinet against direct convolution of its IR kernel,
+// with exactly one block (128 samples) of latency -- the same
+// convention as the spring. Without a kernel the speaker stage is a
+// bypass (never silence), and at other rates the kernel does not
+// apply.
+{
+  const instrument = new ReedEpDSP({ cabinetKernel });
+  const cab = instrument.cabinet;
+  assert(cab.engine, 'cabinet engine not built from kernel');
+  const pcm = Float32Array.from({ length: 48000 }, (_, i) =>
+    i < 5000 ? .2 * Math.sin(i * .13) + .05 * Math.cos(i * .03) : 0);
+  const direct = convolveSame(pcm, cabinetKernel);
+  let maxDiff = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const y = cab.tick(pcm[i]);
+    const expected = i >= 128 ? direct[i - 128] : 0;
+    if (Math.abs(y - expected) > maxDiff) maxDiff = Math.abs(y - expected);
+  }
+  assert(maxDiff < 1e-5, 'cabinet convolution mismatch: ' + maxDiff);
+  console.log(JSON.stringify({ cabinetConvolution: 'direct', maxDiff }));
+
+  const bypass = new ReedEpDSP({ params: { speaker: true } });
+  const plain = new ReedEpDSP();
+  for (const d of [bypass, plain]) d.event(on(60, 1));
+  const bufA = new Float32Array(4800), bufB = new Float32Array(4800);
+  bypass.render(bufA);
+  plain.render(bufB);
+  assert.deepEqual(bufA, bufB);
+
+  const cabRate = new ReedEpDSP({ evaluationRate: 44100, cabinetKernel,
+    params: { speaker: true } });
+  const dryRate2 = new ReedEpDSP({ evaluationRate: 44100 });
+  for (const d of [cabRate, dryRate2]) d.event(on(60, 1));
+  const bufC = new Float32Array(4800), bufD = new Float32Array(4800);
+  cabRate.render(bufC);
+  dryRate2.render(bufD);
+  assert.deepEqual(bufC, bufD);
+  console.log('Cabinet convolution, bypass and rate assertions passed');
+}
+
+function cabinetBench(speakerOn, reverbOn, run) {
+  const instrument = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { speaker: speakerOn, reverbOn } });
+  const times = [];
+  for (let block = -512; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      instrument.event({ type: 'panic' });
+      instrument.event({ type: 'sustain', value: 127 });
+      for (let midi = 65; midi <= 96; midi++) instrument.event(on(midi, midi));
+    } else if (block % 4 === 0) {
+      const midi = 96 - ((block >> 2) & 15);
+      instrument.event(off(midi));
+      instrument.event(on(midi, midi));
+    }
+    instrument.render(out);
+    if (block >= 0) times.push(performance.now() - start);
+    assert(out.every(Number.isFinite));
+    assert.equal(instrument.voices.filter(v => v.active).length, 32);
+  }
+  times.sort((a, b) => a - b);
+  const p99_ms = times[Math.ceil(times.length * .99) - 1];
+  console.log(JSON.stringify({ speakerOn, reverbOn, run, targetVoices: 32, rate: 48000, block: 128,
+    blocks: times.length, p99_ms, max_ms: times.at(-1), deadlineMisses: times.filter(t => t > 128 / 48).length }));
+  assert(p99_ms <= 128 / 48, 'Cabinet DSP exceeded the p99 quantum deadline');
+}
+for (let run = 0; run < 2; run++) {
+  cabinetBench(true, false, run);
+  cabinetBench(true, true, run);
+}
+console.log('Cabinet timing assertions passed');
+
+function renderSpring(instrument, frames) {
+  const buf = new Float32Array(frames);
+  instrument.render(buf);
+  return buf;
+}
+const active = new ReedEpDSP({ springKernels, params: { reverbOn: true, speaker: true } });
+const dry = new ReedEpDSP({ params: { speaker: true } });
+for (const instrument of [active, dry]) instrument.event(on(72, 1));
+assert.notDeepEqual(renderSpring(active, 10000), renderSpring(dry, 10000));
+active.setParams({ reverbAmount: .8 });
+const priorAmount = active.reverbAmount;
+renderSpring(active, 1);
+assert(active.reverbAmount > priorAmount && active.reverbAmount - priorAmount < .002);
+renderSpring(active, 960);
+assert.equal(active.reverbAmount, .8);
+active.setParams({ reverbDecay: .85 });
+assert.equal(active.spring.decay, .85);
+assert.deepEqual(active.spring.targets, [0, 0, 1]);
+active.event({ type: 'panic' });
+assert.equal(active.spring.decay, .85);
+assert.deepEqual(active.spring.targets, [0, 0, 1]);
+assert(renderSpring(active, 24000).every(x => x === 0));
+
+for (const patch of [{ reverbAmount: 0 }, { reverbOn: false }]) {
+  const wetThenDry = new ReedEpDSP({ springKernels, params: { reverbOn: true, tremoloOn: true, speaker: true } });
+  const alwaysDry = new ReedEpDSP({ params: { tremoloOn: true, speaker: true } });
+  for (const instrument of [wetThenDry, alwaysDry]) {
+    instrument.event(on(72, 1));
+    renderSpring(instrument, 10000);
+    instrument.setParams(patch);
+  }
+  wetThenDry.spring.tick = () => { throw new Error('Bypass called the tank'); };
+  assert.deepEqual(renderSpring(wetThenDry, 24000), renderSpring(alwaysDry, 24000));
+}
+
+function springBench(reverbOn, run) {
+  const instrument = new ReedEpDSP({ springKernels, params: { reverbOn } });
+  const times = [];
+  for (let block = -512; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      instrument.event({ type: 'panic' });
+      instrument.event({ type: 'sustain', value: 127 });
+      for (let midi = 65; midi <= 96; midi++) instrument.event(on(midi, midi));
+    } else if (block % 4 === 0) {
+      const midi = 96 - ((block >> 2) & 15);
+      instrument.event(off(midi));
+      instrument.event(on(midi, midi));
+    }
+    instrument.render(out);
+    if (block >= 0) times.push(performance.now() - start);
+    assert(out.every(Number.isFinite));
+    assert.equal(instrument.voices.filter(v => v.active).length, 32);
+  }
+  times.sort((a, b) => a - b);
+  const p99_ms = times[Math.ceil(times.length * .99) - 1];
+  console.log(JSON.stringify({ reverbOn, run, targetVoices: 32, rate: 48000, block: 128,
+    blocks: times.length, p99_ms, max_ms: times.at(-1), deadlineMisses: times.filter(t => t > 128 / 48).length }));
+  assert(p99_ms <= 128 / 48, 'Spring DSP exceeded the p99 quantum deadline');
+}
+for (let run = 0; run < 3; run++) for (const enabled of run % 2 ? [true, false] : [false, true])
+  springBench(enabled, run);
+console.log('Spring model, bypass, runtime controls, panic and timing assertions passed');
+
+// --- Effects chain: Phase 90 / CE-1 / dbx 160 circuit anchors ---
+
+// JFET channel resistance (Shichman-Hodges, DAFx-24 fit of a
+// 2N5952; both regions per the paper's eqs. (11)/(14)-(16)).
+assert(Math.abs(jfetChannelResistance(0, 0) - 188.3) < 4);
+assert(Math.abs(jfetChannelResistance(-1.1, 0) - 413.1) < 10);
+assert.equal(jfetChannelResistance(-2.2, 0), 20e6); // cut off
+// Saturation region: at Vgs = -1.85 V, |Vds| = 0.34 V > vov =
+// 0.171 V, so R = |Vds| / (IS0*(1 - Vgs/Vp)^2*(1 + lambda*|Vds|)).
+assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
+
+// Phase 90 LFO law: VG = 3.25 +- 0.15 V, 65/35 asymmetric triangle
+// (DAFx-24 validation values; the authors' LTspice export of the
+// LFO circuit; Faust vaeffects, ngspice-validated). Against the
+// +5.1 V source reference: phase 0 -> Vgs = -2.00 V (bottom of the
+// sweep), phase 0.325 -> -1.85 V (centre), phase 0.65 -> -1.70 V
+// (top). The first build's constructed +-1.1 V symmetric swing
+// (Vgs in [-2.2, 0]) swept fc from 141 Hz to 18.1 kHz and dwelt
+// above the audible band for most of the cycle — no whoosh, and
+// the wandering wet phase read as a delay-like smear.
+{
+  const probe = new Phase90Phaser(48000);
+  probe.phase = 0;
+  assert(Math.abs(probe.gateVoltage() - -2.0) < 1e-9);
+  probe.phase = 0.65;
+  assert(Math.abs(probe.gateVoltage() - -1.7) < 1e-9);
+}
+
+// Frozen-sweep notch anchors. The small-signal notch formula is
+// notch1 = fc*tan(22.5 deg), fc from jfetChannelResistance(Vgs, 0)
+// in parallel with 24 kohm into 47 nF, bilinear-warped. The R28
+// feedback shifts the realised notch by up to ~15% and adds its
+// resonant peaks, so each anchor scans a window around the formula
+// value and requires a deep null inside it; the three windows must
+// also come out in sweep order (bottom < centre < top), all inside
+// the audible band.
+// Depth note (2026-11-29, resonance fix): with R28 landed on stage
+// 2's (-) node as in the circuit, the returned signal re-injects at
+// the notch frequencies and the first notch is filled — at the
+// sweep bottom it reaches only about -9.5 dB (analytic -9.6 dB;
+// measured null 0.334 against a 1000 Hz reference that itself sits
+// in the second notch's recovery skirt at 0.688, ratio 0.485). The
+// previous output-subtraction form produced -27..-38 dB nulls that
+// the circuit does not have, so the bottom case's depth bound is
+// 0.55; centre and top keep 0.3 (measured ratios 0.233 / 0.243). Amplitudes are small-signal: 0.002 at the
+// bottom (vov = 0.021 V there) and at the centre (at 0.25 the
+// JFET's saturation region makes the response a describing
+// function, not the LTI response the formula describes); 0.25 at
+// the top (vov = 0.321 V, still ohmic at that level).
+{
+  const gainAt = (phase, f, amp) => {
+    const ph = new Phase90Phaser(48000);
+    ph.rateHz = 0; // freeze the LFO wherever the phase is set
+    ph.phase = phase;
+    let acc = 0, n = 0;
+    for (let i = 0; i < 48000; i++) {
+      const y = ph.tick(amp * Math.sin(2 * Math.PI * f * i / 48000));
+      if (i >= 36000) { acc += y * y; n++; }
+    }
+    return Math.sqrt(acc / n) / (amp / Math.SQRT2);
+  };
+  const notchIn = (phase, amp, fLo, fHi) => {
+    let best = Infinity, bestF = 0;
+    for (let i = 0; i <= 80; i++) {
+      const f = fLo * (fHi / fLo) ** (i / 80);
+      const g = gainAt(phase, f, amp);
+      if (g < best) { best = g; bestF = f; }
+    }
+    return { f: bestF, g: best };
+  };
+  const formulaNotch1 = vgs => {
+    const rJ = jfetChannelResistance(vgs, 0);
+    const rEff = 24000 * rJ / (24000 + rJ);
+    const fc = 1 / (2 * Math.PI * rEff * 47e-9);
+    const fa = fc * Math.tan(Math.PI / 8);
+    return 48000 / Math.PI * Math.atan(Math.PI * fa / 48000);
+  };
+  const cases = [
+    { phase: 0, amp: 0.002, refF: 1000, maxDepth: 0.55 },
+    { phase: 0.325, amp: 0.002, refF: 136, maxDepth: 0.3 },
+    { phase: 0.65, amp: 0.25, refF: 300, maxDepth: 0.3 },
+  ];
+  const found = [];
+  for (const c of cases) {
+    const probe = new Phase90Phaser(48000);
+    probe.phase = c.phase;
+    const f0 = formulaNotch1(probe.gateVoltage());
+    const { f, g } = notchIn(c.phase, c.amp, f0 * 0.65, f0 * 1.5);
+    const ref = gainAt(c.phase, c.refF, c.amp);
+    console.log(JSON.stringify({ phaserFrozen: { phase: c.phase, formula: f0, found: f, depth: g / ref } }));
+    assert(g < ref * c.maxDepth, `Phase 90 notch missing near ${f0} Hz at phase ${c.phase}`);
+    found.push(f);
+  }
+  assert(found[0] < found[1] && found[1] < found[2], 'Phase 90 sweep order wrong');
+  assert(found[0] > 80 && found[2] < 2000, 'Phase 90 sweep leaves the audible band');
+}
+
+// Phase 90 crackle regression (2026-11-28): with the LFO running
+// and a full-scale sustained sine, the output must not contain
+// click-like jumps. The first build evaluated the JFET resistance
+// from the capacitor voltage Vx itself instead of the branch
+// voltage (u - Vx); near pinch-off the resistance then switched
+// between ~2.5 kohm and ~24 kohm around each zero crossing of Vx
+// and the render crackled at twice the signal rate (measured
+// 498-1547 click samples in 6 s at 65-220 Hz). Every stage-count /
+// feedback combination must stay click-free, and the defaults must
+// stay at the unit's own values (4 stages, R28 on).
+{
+  const clickCount = (stages, feedback, freq) => {
+    const ph = new Phase90Phaser(48000);
+    ph.stages = stages; ph.feedback = feedback;
+    const n = 4 * 48000;
+    const ds = new Float64Array(n);
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+      const y = ph.tick(Math.sin(2 * Math.PI * freq * i / 48000));
+      ds[i] = Math.abs(y - prev); prev = y;
+    }
+    const sorted = Float64Array.from(ds).sort();
+    const med = sorted[Math.floor(sorted.length / 2)];
+    let clicks = 0;
+    for (let i = 1; i < n; i++) if (ds[i] > Math.max(12 * med, 0.02)) clicks++;
+    return clicks;
+  };
+  for (const stages of [2, 4, 6]) for (const feedback of [true, false]) {
+    for (const freq of [65.4, 220]) {
+      assert.equal(clickCount(stages, feedback, freq), 0,
+        `Phase 90 crackle: stages=${stages} fb=${feedback} f=${freq}`);
+    }
+  }
+  const dflt = new Phase90Phaser(48000);
+  assert.equal(dflt.stages, 4);
+  assert.equal(dflt.feedback, true);
+  console.log('Phase 90 crackle regression and stage/feedback assertions passed');
+}
+
+// CE-1 BBD transport: with the clock frozen at the 129.7 kHz centre,
+// an impulse must cross the 256-tick FIFO in ~1.97 ms.
+{
+  const ch = new Ce1Chorus(48000);
+  ch.clockHz = () => 129681;
+  let peakAt = -1, peakVal = 0;
+  for (let i = 0; i < 9600; i++) {
+    const y = ch.tick(i === 100 ? 1 : 0);
+    if (i > 100 && Math.abs(y) > peakVal) { peakVal = Math.abs(y); peakAt = i; }
+  }
+  const delayMs = (peakAt - 100) / 48;
+  console.log(JSON.stringify({ ce1FrozenDelayMs: delayMs }));
+  assert(delayMs > 1.6 && delayMs < 2.4, 'CE-1 BBD delay out of range: ' + delayMs);
+
+  // Vibrato mode is wet-only and passes DC at unity in-band gain.
+  const vb = new Ce1Chorus(48000);
+  vb.mode = 'vibrato';
+  vb.clockHz = () => 129681;
+  let last = 0;
+  for (let i = 0; i < 48000; i++) last = vb.tick(0.5);
+  assert(Math.abs(last - 0.5) < 0.02, 'CE-1 vibrato wet gain: ' + last);
+}
+
+// CE-1 wet-path EQ (2026-11-28): with the clock frozen, the wet
+// signal (vibrato mode = wet only) must show the documented shape
+// — the pre-BBD shelf (R13/C08 over R15) surviving the post-BBD
+// network (R41/C26 cutting from ~1.5 kHz) as a presence lift
+// around 1-2 kHz, and the wet down ~5.6 dB at 6 kHz (the simulator
+// of the drawing puts the wet -3 dB near 4.5 kHz). The first
+// build's two 8 kHz Butterworths gave a flat midrange and only
+// -2.3 dB at 6 kHz: a dark, distant wet that does not read as a
+// CE-1.
+{
+  const wetGain = f => {
+    const c = new Ce1Chorus(48000);
+    c.mode = 'vibrato';
+    c.clockHz = () => 129681;
+    let acc = 0, n = 0;
+    for (let i = 0; i < 48000; i++) {
+      const y = c.tick(Math.sin(2 * Math.PI * f * i / 48000));
+      if (i >= 36000) { acc += y * y; n++; }
+    }
+    return Math.sqrt(acc / n) / (1 / Math.SQRT2);
+  };
+  const g100 = wetGain(100), g2000 = wetGain(2000), g6000 = wetGain(6000);
+  console.log(JSON.stringify({ ce1WetEq: { g100, g2000, g6000 } }));
+  assert(g2000 > g100 * 1.04 && g2000 < g100 * 1.3, 'CE-1 presence lift missing: ' + g2000 / g100);
+  assert(g6000 < g100 * 0.68 && g6000 > g100 * 0.38, 'CE-1 post rolloff wrong: ' + g6000 / g100);
+}
+
+// CE-1 clock law (2026-11-28 revision): the drawn control path —
+// R79/R78 scaling (x0.63, centre 4.8 V), D05 clamp at -0.5 V, and a
+// multivibrator stand-in whose PERIOD is linear in the control
+// voltage. Anchors: delay endpoints 1.28 / 4.17 ms, a dwell at the
+// minimum delay from the clamp, and the wet pitch deviation at the
+// default Intensity staying near +-10 cents (the superseded
+// frequency-linear law peaked at +-28 cents, bursting at the
+// long-delay end). Chorus Depth scales the swing around the centre.
+{
+  const probe = new Ce1Chorus(48000);
+  const delayAt = p => { probe.lfoPhase = p; return 256000 / probe.clockHz(); };
+  const M = 1440, delays = [];
+  for (let i = 0; i < M; i++) delays.push(delayAt(i / M));
+  const dMin = Math.min(...delays), dMax = Math.max(...delays);
+  const dwell = delays.filter(d => d < 1.33).length / M;
+  console.log(JSON.stringify({ ce1Law: { dMin, dMax, dwell } }));
+  assert(Math.abs(dMin - 1.28) < 0.03, 'CE-1 min delay (clamp): ' + dMin);
+  assert(dMax > 4.05 && dMax < 4.3, 'CE-1 max delay: ' + dMax);
+  assert(dwell > 0.04 && dwell < 0.14, 'CE-1 clamp dwell fraction: ' + dwell);
+  // Pitch deviation from the trajectory at Intensity 0.4 (0.923 Hz).
+  let peak = 0;
+  for (let i = 0; i < M; i++) {
+    const slope = (delays[(i + 1) % M] - delays[i]) * M * 0.923 / 1000; // s/s
+    peak = Math.max(peak, Math.abs(1200 * Math.log2(1 - slope)));
+  }
+  console.log(JSON.stringify({ ce1LawPeakCents: peak }));
+  assert(peak > 6 && peak < 17, 'CE-1 pitch deviation peak: ' + peak);
+  // Depth 0 freezes the clock; depth 0.5 narrows the swing and no
+  // longer reaches the clamp.
+  probe.depth = 0;
+  assert(Math.abs(delayAt(0) - delayAt(0.5)) < 1e-9, 'CE-1 depth 0 not frozen');
+  probe.depth = 0.5;
+  const half = Array.from({ length: M }, (_, i) => delayAt(i / M));
+  assert(Math.max(...half) < 3.6 && Math.min(...half) > 1.6,
+    'CE-1 depth 0.5 swing: ' + Math.min(...half) + '-' + Math.max(...half));
+  probe.depth = 1;
+}
+
+// dbx 160: static curve, attack law, release slope (manual figures).
+{
+  const mk = (thr, ratio) => {
+    const c = new Dbx160Compressor(48000);
+    c.thresholdDb = thr; c.ratio = ratio;
+    return c;
+  };
+  const runDb = (comp, seconds, amp, freq = 200) => {
+    let acc = 0, n = 0;
+    const total = Math.round(seconds * 48000);
+    for (let i = 0; i < total; i++) {
+      const y = comp.tick(amp * Math.sin(2 * Math.PI * freq * i / 48000));
+      if (i >= total - 4800) { acc += y * y; n++; }
+    }
+    return 10 * Math.log10(acc / n);
+  };
+  // Sine at RMS -10 dBFS, threshold -18, ratio 4 -> GR = 6 dB.
+  const outDb = runDb(mk(-18, 4), 1.0, Math.SQRT2 * 10 ** (-10 / 20));
+  assert(Math.abs(outDb - (-16)) < 0.8, 'dbx 160 static curve: ' + outDb);
+  // Below threshold the VCA is at unity.
+  const under = runDb(mk(-18, 4), 1.0, Math.SQRT2 * 10 ** (-30 / 20));
+  assert(Math.abs(under - (-30)) < 0.4, 'dbx 160 below threshold: ' + under);
+  // +10 dB step at ~infinite ratio: 63% of the gain reduction in
+  // ~15 ms per the manual (tolerance covers the RMS averager).
+  const atk = mk(-18, 120);
+  const amp = Math.SQRT2 * 10 ** (-8 / 20);
+  let cross = -1;
+  for (let i = 0; i < 4800; i++) {
+    atk.tick(amp * Math.sin(2 * Math.PI * 200 * i / 48000));
+    if (cross < 0 && atk.grDb >= 0.63 * 10 * (1 - 1 / 120)) cross = i / 48;
+  }
+  console.log(JSON.stringify({ dbx160: { staticOutDb: outDb, attack10dB_ms: cross } }));
+  assert(cross > 6 && cross < 30, 'dbx 160 attack timing: ' + cross);
+  // Release is 120 dB/s linear in dB: 50 ms of silence returns 6 dB.
+  const rel = mk(-18, 4);
+  runDb(rel, 0.5, Math.SQRT2 * 10 ** (-6 / 20));
+  const before = rel.grDb;
+  for (let i = 0; i < 2400; i++) rel.tick(0);
+  console.log(JSON.stringify({ dbx160Release: { before, after: rel.grDb } }));
+  assert(Math.abs((before - rel.grDb) - 6) < 1.5, 'dbx 160 release slope');
+}
+
+// Integration: all-off is an exact bypass; any stage on changes the
+// signal; panic silences and resets the chain.
+{
+  const plain = new ReedEpDSP({ springKernels, cabinetKernel });
+  const fxOff = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { compOn: false, phaserOn: false, chorusOn: false } });
+  for (const d of [plain, fxOff]) d.event(on(60, 1));
+  const bufA = new Float32Array(4800), bufB = new Float32Array(4800);
+  plain.render(bufA);
+  fxOff.render(bufB);
+  assert.deepEqual(bufA, bufB);
+  // The comp patch lowers the threshold to -40 dB (inside the
+  // panel range): a single C4 at the default Level peaks at
+  // -22.5 dBFS and its 4 ms power average never crosses the
+  // -18 dB default threshold, so at defaults the stage is
+  // correctly idle and the buffer would be unchanged.
+  for (const patch of [{ compOn: true, compThr: -40 }, { phaserOn: true }, { chorusOn: true }]) {
+    const fxOn = new ReedEpDSP({ params: patch });
+    fxOn.event(on(60, 1));
+    const bufC = new Float32Array(4800);
+    fxOn.render(bufC);
+    assert.notDeepEqual(bufC, bufA);
+    fxOn.event({ type: 'panic' });
+    const bufD = new Float32Array(4800);
+    fxOn.render(bufD);
+    assert(bufD.every(x => x === 0));
+  }
+  console.log('Effects bypass/on/panic assertions passed');
+}
+
+// Output EQ (MK1 Baxandall law): shelf anchors and flat bypass.
+// (knob - 0.5) * 24 dB -> knob 1.0 is +12 dB, 0.75 is +6 dB, 0 is
+// -12 dB; low shelf 200 Hz, high shelf 2000 Hz, both flat at centre.
+{
+  const gainAt = (patch, f) => {
+    const eq = new ReedEpOutputEq(48000);
+    eq.configure(patch);
+    let acc = 0, n = 0;
+    for (let i = 0; i < 48000; i++) {
+      const y = eq.tick(Math.sin(2 * Math.PI * f * i / 48000));
+      if (i >= 43200) { acc += y * y; n++; }
+    }
+    return 20 * Math.log10(Math.sqrt(acc / n) * Math.SQRT2);
+  };
+  const flat = new ReedEpOutputEq(48000);
+  flat.configure({ eqLow: 0.5, eqHigh: 0.5 });
+  assert.equal(flat.active, false);
+  assert(Math.abs(gainAt({ eqLow: 1 }, 40) - 12) < 0.15, 'EQ low +12 dB anchor');
+  assert(Math.abs(gainAt({ eqLow: 0 }, 40) + 12) < 0.15, 'EQ low -12 dB anchor');
+  assert(Math.abs(gainAt({ eqLow: 0.75 }, 40) - 6) < 0.15, 'EQ low +6 dB anchor');
+  assert(Math.abs(gainAt({ eqLow: 1 }, 1000)) < 0.1, 'EQ low shelf leaks at 1 kHz');
+  assert(Math.abs(gainAt({ eqHigh: 1 }, 12000) - 12) < 0.15, 'EQ high +12 dB anchor');
+  assert(Math.abs(gainAt({ eqHigh: 0 }, 12000) + 12) < 0.15, 'EQ high -12 dB anchor');
+  assert(Math.abs(gainAt({ eqHigh: 1 }, 200)) < 0.1, 'EQ high shelf leaks at 200 Hz');
+  // Integration: explicit centre settings render byte-identically to
+  // the default instrument; moving a knob changes the output.
+  const plain = new ReedEpDSP({ springKernels, cabinetKernel });
+  const centred = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { eqLow: 0.5, eqHigh: 0.5 } });
+  for (const d of [plain, centred]) d.event(on(60, 1));
+  const bufA = new Float32Array(4800), bufB = new Float32Array(4800);
+  plain.render(bufA);
+  centred.render(bufB);
+  assert.deepEqual(bufA, bufB);
+  const boosted = new ReedEpDSP({ params: { eqLow: 0.75 } });
+  boosted.event(on(60, 1));
+  const bufC = new Float32Array(4800);
+  boosted.render(bufC);
+  assert.notDeepEqual(bufC, bufA);
+  console.log('Output EQ shelf, centre-bypass and integration assertions passed');
+}
+
+// Worst-case load: 32 voices + tremolo + speaker + spring + all
+// three effects stages + output EQ off-centre.
+function effectsBench(run) {
+  const instrument = new ReedEpDSP({ springKernels, cabinetKernel, params: {
+    speaker: true, reverbOn: true, tremoloOn: true, tremoloMode: 'optical',
+    compOn: true, phaserOn: true, chorusOn: true, eqLow: 0.75, eqHigh: 0.25 } });
+  const times = [];
+  for (let block = -512; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      instrument.event({ type: 'panic' });
+      instrument.event({ type: 'sustain', value: 127 });
+      for (let midi = 65; midi <= 96; midi++) instrument.event(on(midi, midi));
+    } else if (block % 4 === 0) {
+      const midi = 96 - ((block >> 2) & 15);
+      instrument.event(off(midi));
+      instrument.event(on(midi, midi));
+    }
+    instrument.render(out);
+    if (block >= 0) times.push(performance.now() - start);
+    assert(out.every(Number.isFinite));
+    assert.equal(instrument.voices.filter(v => v.active).length, 32);
+  }
+  times.sort((a, b) => a - b);
+  const p99_ms = times[Math.ceil(times.length * .99) - 1];
+  console.log(JSON.stringify({ effectsAllOn: true, run, targetVoices: 32, rate: 48000, block: 128,
+    blocks: times.length, p99_ms, max_ms: times.at(-1), deadlineMisses: times.filter(t => t > 128 / 48).length }));
+  assert(p99_ms <= 128 / 48, 'Effects DSP exceeded the p99 quantum deadline');
+}
+for (let run = 0; run < 2; run++) effectsBench(run);
+console.log('Effects timing assertions passed');

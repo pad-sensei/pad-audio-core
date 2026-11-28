@@ -104,3 +104,23 @@ window.audioCoreConfig = {
 - `~/64-pad-visualizer/audio-core/audio-master.js` — `validateAudioCoreConfig()` 実装本体
 - `~/.claude/plans/phase3-standalone-platform.md` v5 §Interface 1.1-1.7 — 7 sub-interface の詳細スキーマ
 - `~/pad-sensei/SSOT.md` §SSOT 責務 — DSP / voicing / UI / host-adapter の責務マップ
+
+### リード EP（ローカル試作）
+
+Load `reed-ep-worklet-engine.js` before selecting `reedep:Reed EP`.
+Use a 48 kHz context (`audioCoreConfig.sampleRate = 48000` before loading
+`audio-master.js`), and await `selectSound('reedep:Reed EP')` (or
+`setEngine('reedep')`) before accepting input. A false result means unavailable.
+The node connects directly to `masterBus`; leave the master filters off for
+comparison. Pass raw MIDI velocity divided by 127 to `noteOn` without a
+controller curve, use `setSustain` for CC64 and `noteOffAll` for panic.
+Serve this directory over localhost and open `tools/reed-ep-render/` for
+the isolated audition host. No MK1 preset or DSP is used there.
+
+After initialization, `reedEpWorkletSetParams(audioCtx, patch)` sends a partial
+parameter update through the node's port at the current audio frame. The field
+names, ranges and defaults are in `REED_EP_PARAMS` (`reed-ep-dsp.js`). These same
+fields are accepted by `new ReedEpDSP({ params })` and the optional JSON argument
+to `tools/reed-ep-render/render.mjs`. Level defaults to the audition gain. For
+legacy hosts, an explicit note gain is used instead until Level is explicitly
+set, never multiplied by it. Panic clears sound and optical history, not settings.

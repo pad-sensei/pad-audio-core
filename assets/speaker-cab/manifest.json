@@ -1,0 +1,10 @@
+{
+  "source": "build/wurli-speaker/lut/cabinet_ir.wav",
+  "format": "float32 LE, mono, 48000 Hz, no header",
+  "files": {
+    "cabinet.f32": {
+      "samples": 7808,
+      "seconds": 0.16266666666666665
+    }
+  }
+}

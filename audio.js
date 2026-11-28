@@ -33,6 +33,11 @@ function ensureAudioResumed() {
 document.addEventListener('mousedown', ensureAudioResumed, { once: true });
 document.addEventListener('touchstart', ensureAudioResumed, { once: true });
 
+async function prepareReedEp() {
+  if (typeof reedEpWorkletInit !== 'function') return false;
+  return reedEpWorkletInit(audioCtx, masterBus);
+}
+
 function getAudioCtx() { ensureAudioResumed(); return audioCtx; }
 
 // --- WebAudioFont player (lazy — may not be loaded yet if CDN async) ---

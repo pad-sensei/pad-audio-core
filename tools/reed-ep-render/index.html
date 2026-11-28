@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>リード EP — ローカル試奏</title>
+<style>
+body { font: 17px system-ui; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+button { font: inherit; padding: .65rem; margin: .2rem; touch-action: none; }
+#params { display: grid; gap: .35rem; margin: 1rem 0; }
+#params label { display: grid; grid-template-columns: 8rem minmax(5rem, 1fr) 6rem; align-items: center; gap: .5rem; }
+#params input[type="checkbox"], #params select { justify-self: start; }
+kbd { font: inherit; font-weight: 700; }
+</style>
+<script>window.audioCoreConfig = {schemaVersion: 1, sampleRate: 48000}; window.AUDIO_CORE_BASE = '../../';</script>
+<script src="../../audio-master.js"></script>
+<script src="../../audio-engines.js"></script>
+<script src="../../audio-overlay.js"></script>
+<script src="../../audio-persistence.js"></script>
+<script src="../../reed-ep-worklet-engine.js"></script>
+<script src="../../audio-voice.js"></script>
+<script src="../../audio.js"></script>
+</head>
+<body>
+<h1>リード EP</h1>
+<button id="start">試奏開始</button><button id="panic" disabled>全消音</button>
+<p id="status" role="status">48 kHz · 電気出力</p>
+<p>画面の鍵盤、PCキー <kbd>A W S E D F T G Y H U J K</kbd>、または MIDI 鍵盤。PC は Shift で強打、Space でペダル。</p>
+<div id="keys"></div>
+<fieldset id="params" disabled><legend>音色パラメータ</legend>
+<small>Simple は正弦波での比較用です。Optical は光学式の試作です。</small>
+</fieldset>
+<script>
+const start = document.querySelector('#start');
+const panic = document.querySelector('#panic');
+const statusText = document.querySelector('#status');
+const held = new Set();
+const board = [...'awsedftgyhujk'];
+let ready = false;
+let populateParams;
+const paramsReady = import('../../reed-ep-dsp.js').then(({ REED_EP_PARAMS }) => {
+  const panel = document.querySelector('#params');
+  for (const [key, [name, initial, min, max, step, unit]] of Object.entries(REED_EP_PARAMS)) {
+    const label = document.createElement('label');
+    const input = document.createElement(Array.isArray(min) ? 'select' : 'input');
+    const output = document.createElement('output');
+    input.id = key;
+    input.setAttribute('aria-label', name);
+    output.htmlFor = key;
+    const logHz = key === 'elecHP';
+    if (input.tagName === 'SELECT') {
+      for (const mode of min) input.add(new Option(mode === 'optical' ? 'LED' : mode, mode));
+      input.value = initial;
+    } else if (typeof initial === 'boolean') {
+      input.type = 'checkbox';
+      input.checked = initial;
+    } else {
+      input.type = 'range';
+      input.min = logHz ? 0 : min;
+      input.max = logHz ? 1 : max;
+      input.step = key === 'level' ? 'any' : logHz ? 0.001 : step;
+      input.value = logHz ? Math.log(initial / min) / Math.log(max / min) : initial;
+    }
+    const display = value => {
+      output.value = typeof value === 'boolean' ? (value ? 'On' : 'Off')
+        : unit === 'knob' ? (1 + 9 * value).toFixed(1)
+        : typeof value === 'number' ? value + (unit ? ' ' + unit : '') : '';
+    };
+    display(initial);
+    input.oninput = () => {
+      const value = typeof initial === 'boolean' ? input.checked
+        : typeof initial === 'string' ? input.value
+        : logHz ? Math.round(min * (max / min) ** input.valueAsNumber) : input.valueAsNumber;
+      display(value);
+      reedEpWorkletSetParams(audioCtx, { [key]: value });
+    };
+    label.append(name, input, output);
+    panel.append(label);
+  }
+  populateParams = () => { panel.disabled = false; };
+});
+for (const [i, name] of ['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B','C'].entries()) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.disabled = true;
+  b.onpointerdown = e => {
+    b.setPointerCapture(e.pointerId);
+    noteOn(60 + i, (e.shiftKey ? 120 : 65) / 127);
+  };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => noteOff(60 + i);
+  document.querySelector('#keys').append(b);
+}
+function receiveMidi({ data: [cmd, n, v] }) {
+  if (!ready) return;
+  switch (cmd >> 4) {
+    case 8: noteOff(n); break;
+    case 9: noteOn(n, v / 127); break;
+    case 11:
+      if (n === 64) setSustain(v);
+      if (n === 120 || n === 123) noteOffAll();
+      break;
+  }
+}
+start.onclick = async () => {
+  start.disabled = true;
+  try {
+    const resume = audioCtx.resume();
+    const prepared = await selectSound('reedep:Reed EP');
+    await resume;
+    if (!prepared) throw new Error('48 kHz Worklet が利用できません');
+    await paramsReady;
+    populateParams();
+    ready = true;
+    panic.disabled = false;
+    for (const b of document.querySelectorAll('#keys button')) b.disabled = false;
+    statusText.textContent = '試奏できます';
+    navigator.requestMIDIAccess?.().then(access => {
+      const bind = () => { for (const input of access.inputs.values()) input.onmidimessage = receiveMidi; };
+      bind();
+      access.onstatechange = bind;
+    }).catch(() => {});
+  } catch (e) { statusText.textContent = '試奏不可 — ' + e.message; }
+};
+panic.onclick = () => { held.clear(); noteOffAll(); };
+window.addEventListener('keydown', e => {
+  if (e.target.closest?.('input, select, button') && e.code === 'Space') return;
+  if (!ready || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  const i = board.indexOf(e.key.toLowerCase());
+  if (i >= 0) {
+    e.preventDefault();
+    held.add(i);
+    noteOn(60 + i, (e.shiftKey ? 120 : 65) / 127);
+  } else if (e.code === 'Space') { e.preventDefault(); setSustain(true); }
+});
+window.addEventListener('keyup', e => {
+  if (!ready) return;
+  const i = board.indexOf(e.key.toLowerCase());
+  if (held.delete(i)) noteOff(60 + i);
+  if (e.code === 'Space') { e.preventDefault(); setSustain(false); }
+});
+window.addEventListener('blur', () => { if (ready) panic.onclick(); });
+</script>
+</body>
+</html>

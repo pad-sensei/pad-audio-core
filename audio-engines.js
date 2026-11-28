@@ -17,6 +17,8 @@
 
 // ======== SOUND ENGINES ========
 const ENGINES = {
+  reedep: { name: 'リード EP', defaultPreset: 'Reed EP',
+    presets: { 'Reed EP': { reedep: true, label: 'リード EP' } } },
   epiano: {
     name: 'E.PIANO',
     presets: {
@@ -56,6 +58,7 @@ function setEngine(key) {
   renderSoundControls();
   saveSoundSettings();
   _updateEpMixerVisibility();
+  if (AudioState.instrument.reedep) return prepareReedEp();
 }
 
 // D-9 (2026-04-25): preset 切替時に worklet へ全 param (spring 含む) を push。
@@ -120,6 +123,7 @@ function selectSound(combinedValue) {
   var b = (typeof window !== 'undefined' && window.audioCoreConfig)
     ? window.audioCoreConfig.mixer : null;
   if (b && b.redispatchTremolo) b.redispatchTremolo();
+  if (AudioState.instrument.reedep) return prepareReedEp();
 }
 
 function setPreset(name) {

@@ -60,6 +60,7 @@ function _updateMuteBtn() {
 function toggleSoundMute() {
   _soundMuted = !_soundMuted;
   _updateMuteBtn();
+  if (_soundMuted && AudioState.instrument.reedep) noteOffAll();
   // 2026-04-15 fix: also apply to audio output (existing voices keep playing
   // otherwise; noteOn _soundMuted guard only blocks new triggers).
   var b = (typeof window !== 'undefined' && window.audioCoreConfig)
@@ -69,18 +70,25 @@ function toggleSoundMute() {
 }
 
 function noteOn(midi, velocity, outputGain, _retries) {
+  if (velocity === 0) return noteOff(midi);
   velocity = velocity || 0.8;
-  if (outputGain === undefined) outputGain = 1.0;
   if (_soundMuted) return;
   ensureAudioResumed();
   _hidePadHint();
   // Kill same note if re-triggered
   const existing = activeVoices.get(midi);
   if (existing) {
-    try { existing.envelope.cancel(); } catch(_){}
-    activeVoices.delete(midi);
+    if (!existing.reedep || !AudioState.instrument.reedep) noteOff(midi);
   }
 
+  if (AudioState.instrument.reedep) {
+    if (typeof reedEpWorkletNoteOn !== 'function') return;
+    const envelope = reedEpWorkletNoteOn(audioCtx, midi, velocity, outputGain);
+    if (envelope) activeVoices.set(midi, { envelope, reedep: true });
+    return;
+  }
+
+  if (outputGain === undefined) outputGain = 1.0;
   triggerAutoFilter();
 
   // Per-voice saturation chain (velocity-driven)
@@ -132,9 +140,11 @@ function noteOff(midi) {
 
 function noteOffAll() {
   for (const [midi, v] of [...activeVoices.entries()]) {
-    v.envelope.cancel();
+    if (!v.reedep) v.envelope.cancel();
   }
   activeVoices.clear();
+  _sustainOn = false;
+  if (typeof reedEpPost === 'function') reedEpPost(audioCtx, { type: 'panic' });
   // Kill any lingering WebAudioFont voices not tracked in activeVoices
   if (wafPlayer) wafPlayer.cancelQueue(audioCtx);
 }
@@ -142,7 +152,8 @@ function noteOffAll() {
 // Sustain pedal (MIDI CC64). Forwards to worklet for physical model mode.
 var _sustainOn = false;
 function setSustain(on) {
-  _sustainOn = !!on;
+  _sustainOn = typeof on === 'number' ? on >= 64 : !!on;
+  if (typeof reedEpPost === 'function') reedEpPost(audioCtx, { type: 'sustain', value: _sustainOn ? 127 : 0 });
   if (_useEpianoWorklet && typeof epianoWorkletSetSustain === 'function') {
     epianoWorkletSetSustain(_sustainOn);
   }
