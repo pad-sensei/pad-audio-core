@@ -1,5 +1,5 @@
 {
-  "source": "build/wurli-spring-alt/lut/kernel_decay{030,050,085}.wav",
+  "source": "build/wurli-spring-alt/lut/kernel_decay{030,050,085,100}.wav",
   "format": "float32 LE, mono, 48000 Hz, no header",
   "files": {
     "kernel_decay030.f32": {
@@ -13,6 +13,10 @@
     "kernel_decay085.f32": {
       "samples": 240000,
       "seconds": 5
+    },
+    "kernel_decay100.f32": {
+      "samples": 480000,
+      "seconds": 10
     }
   }
 }

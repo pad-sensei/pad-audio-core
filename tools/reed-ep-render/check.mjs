@@ -9,7 +9,7 @@ import { convolveSame } from '../spring-alt/fft.mjs';
 // Spring LUT kernels (canonical WAV form).
 const lutDir = join(dirname(fileURLToPath(import.meta.url)),
   '..', '..', '..', '..', 'build', 'wurli-spring-alt', 'lut');
-const springKernels = ['030', '050', '085'].map(tag =>
+const springKernels = ['030', '050', '085', '100'].map(tag =>
   readWav(join(lutDir, `kernel_decay${tag}.wav`)).samples);
 
 // Cabinet IR kernel (canonical WAV form).
@@ -190,6 +190,20 @@ console.log('Runtime parameters and tremolo assertions passed');
   assert(midDiff < 1e-5, 'LUT spring interpolation mismatch: ' + midDiff);
   console.log(JSON.stringify({ lutSpringMidpoint: 'decay0675', maxDiff: midDiff }));
 
+  // The extension anchor at decay 1.00 (10 s kernel, damping halved)
+  // also matches direct convolution, with all weight on the 4th kernel.
+  const top = new ReedEpDSP({ springKernels, params: { reverbDecay: 1 } });
+  assert.deepEqual(top.spring.weights, [0, 0, 0, 1]);
+  const topRef = convolveSame(send, springKernels[3]); // decay 1.00
+  let topDiff = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const wet = top.spring.tick(pcm[i]);
+    const expected = i >= 128 ? 0.5 * topRef[i - 128] : 0;
+    if (Math.abs(wet - expected) > topDiff) topDiff = Math.abs(wet - expected);
+  }
+  assert(topDiff < 1e-5, 'LUT spring extension anchor mismatch: ' + topDiff);
+  console.log(JSON.stringify({ lutSpringAnchor: 'decay100', maxDiff: topDiff }));
+
   // The LUT is 48 kHz only: at other rates the wet path stays silent
   // and the render equals the reverb-off render.
   const wetRate = new ReedEpDSP({ evaluationRate: 44100, springKernels,
@@ -292,10 +306,10 @@ renderSpring(active, 960);
 assert.equal(active.reverbAmount, .8);
 active.setParams({ reverbDecay: .85 });
 assert.equal(active.spring.decay, .85);
-assert.deepEqual(active.spring.targets, [0, 0, 1]);
+assert.deepEqual(active.spring.targets, [0, 0, 1, 0]);
 active.event({ type: 'panic' });
 assert.equal(active.spring.decay, .85);
-assert.deepEqual(active.spring.targets, [0, 0, 1]);
+assert.deepEqual(active.spring.targets, [0, 0, 1, 0]);
 assert(renderSpring(active, 24000).every(x => x === 0));
 
 for (const patch of [{ reverbAmount: 0 }, { reverbOn: false }]) {
@@ -388,6 +402,18 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
 // JFET's saturation region makes the response a describing
 // function, not the LTI response the formula describes); 0.25 at
 // the top (vov = 0.321 V, still ohmic at that level).
+// Reference change (2026-11-29, stage mismatch): the stages now
+// carry per-stage Vp/C spread, so the notch structure moves per
+// unit and a reference parked inside it (1000 Hz for the bottom
+// case) can itself land in a null — with the spread in, the
+// 1000 Hz gain at the sweep bottom collapsed and the ratio
+// inverted (>1). All three cases now reference the low passband
+// at 60 Hz, below every first notch. Measured with the spread:
+// nulls 137.0 / 811.8 / 1198.1 Hz (formula 135.8 / 688.3 /
+// 1239.0), depth ratios vs 40 Hz 0.560 / 0.327 / 0.327 (the
+// 60 Hz reference sits slightly higher in the passband, so the
+// ratios here read a little lower). Bounds: 0.55 bottom (the
+// R28-filled null), 0.45 centre and top.
 {
   const gainAt = (phase, f, amp) => {
     const ph = new Phase90Phaser(48000);
@@ -417,9 +443,9 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
     return 48000 / Math.PI * Math.atan(Math.PI * fa / 48000);
   };
   const cases = [
-    { phase: 0, amp: 0.002, refF: 1000, maxDepth: 0.55 },
-    { phase: 0.325, amp: 0.002, refF: 136, maxDepth: 0.3 },
-    { phase: 0.65, amp: 0.25, refF: 300, maxDepth: 0.3 },
+    { phase: 0, amp: 0.002, refF: 60, maxDepth: 0.55 },
+    { phase: 0.325, amp: 0.002, refF: 60, maxDepth: 0.45 },
+    { phase: 0.65, amp: 0.25, refF: 60, maxDepth: 0.45 },
   ];
   const found = [];
   for (const c of cases) {
@@ -476,7 +502,12 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
 }
 
 // CE-1 BBD transport: with the clock frozen at the 129.7 kHz centre,
-// an impulse must cross the 256-tick FIFO in ~1.97 ms.
+// an impulse must cross the 256-tick FIFO in ~1.97 ms. Since the
+// 2026-11-29 oversampling the wet path also crosses the resampler
+// pair, a constant 32 host samples (0.67 ms) of interface latency
+// that is not part of the transport; it is subtracted here so the
+// anchor keeps measuring the FIFO itself (measured raw peak
+// 2.73 ms, net 2.06 ms; the FIFO and the clock law are unchanged).
 {
   const ch = new Ce1Chorus(48000);
   ch.clockHz = () => 129681;
@@ -485,17 +516,31 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
     const y = ch.tick(i === 100 ? 1 : 0);
     if (i > 100 && Math.abs(y) > peakVal) { peakVal = Math.abs(y); peakAt = i; }
   }
-  const delayMs = (peakAt - 100) / 48;
+  const delayMs = (peakAt - 100 - 32) / 48;
   console.log(JSON.stringify({ ce1FrozenDelayMs: delayMs }));
   assert(delayMs > 1.6 && delayMs < 2.4, 'CE-1 BBD delay out of range: ' + delayMs);
 
-  // Vibrato mode is wet-only and passes DC at unity in-band gain.
+  // Vibrato mode is wet-only. Its 100 Hz gain is the circuit's,
+  // not unity: IC-1's feedback-divider low cut (C07/R12, ~34 Hz)
+  // sits in the shared input path, worth x0.947 at 100 Hz, and
+  // the stage's soft saturation takes a little more at this
+  // amplitude (0.15 in = 2.3 V at IC-1's output) -- together
+  // ~0.91, measured 0.908. (Was a DC test until 2026-11-29: the
+  // input stage's highpass blocks DC, as the unit's capacitors
+  // do, so the gain is measured on a 100 Hz sine instead. The
+  // anchor was re-centred when the level structure became the
+  // circuit's own (gain-48 preamp, 2026-11-29); before that the
+  // preamp was a unity stage and the same test read ~1.00.)
   const vb = new Ce1Chorus(48000);
   vb.mode = 'vibrato';
   vb.clockHz = () => 129681;
-  let last = 0;
-  for (let i = 0; i < 48000; i++) last = vb.tick(0.5);
-  assert(Math.abs(last - 0.5) < 0.02, 'CE-1 vibrato wet gain: ' + last);
+  let acc = 0, n = 0;
+  for (let i = 0; i < 48000; i++) {
+    const y = vb.tick(0.15 * Math.sin(2 * Math.PI * 100 * i / 48000));
+    if (i >= 36000) { acc += y * y; n++; }
+  }
+  const vbGain = Math.sqrt(acc / n) / (0.15 / Math.SQRT2);
+  assert(Math.abs(vbGain - 0.91) < 0.04, 'CE-1 vibrato wet gain: ' + vbGain);
 }
 
 // CE-1 wet-path EQ (2026-11-28): with the clock frozen, the wet
@@ -508,16 +553,22 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
 // -2.3 dB at 6 kHz: a dark, distant wet that does not read as a
 // CE-1.
 {
+  // Test amplitude 0.1 since 2026-11-29: the stage runs in volts
+  // (CE1_VFS = 4.5 V per unit), so the old full-scale sine put
+  // 4.5 V into an input specified at 80 mV sensitivity and drove
+  // the BBD law into deep overload — the anchor would measure
+  // saturation, not the EQ shape. At 0.1 (0.45 V) the chip feed
+  // stays in the law's nominal region even at the shelf's top.
   const wetGain = f => {
     const c = new Ce1Chorus(48000);
     c.mode = 'vibrato';
     c.clockHz = () => 129681;
     let acc = 0, n = 0;
     for (let i = 0; i < 48000; i++) {
-      const y = c.tick(Math.sin(2 * Math.PI * f * i / 48000));
+      const y = c.tick(0.1 * Math.sin(2 * Math.PI * f * i / 48000));
       if (i >= 36000) { acc += y * y; n++; }
     }
-    return Math.sqrt(acc / n) / (1 / Math.SQRT2);
+    return Math.sqrt(acc / n) / (0.1 / Math.SQRT2);
   };
   const g100 = wetGain(100), g2000 = wetGain(2000), g6000 = wetGain(6000);
   console.log(JSON.stringify({ ce1WetEq: { g100, g2000, g6000 } }));
@@ -603,6 +654,168 @@ assert(Math.abs(jfetChannelResistance(-1.85, 0.34) - 8837) < 60);
   for (let i = 0; i < 2400; i++) rel.tick(0);
   console.log(JSON.stringify({ dbx160Release: { before, after: rel.grDb } }));
   assert(Math.abs((before - rel.grDb) - 6) < 1.5, 'dbx 160 release slope');
+}
+
+// GR meter readout (display only): silence reads zero; a loud chord
+// drives current/peak up to the compressor's own grDb; reading
+// clears the peak back to the current value; with the stage off the
+// readout is zero.
+{
+  const inst = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { compOn: true, compThr: -40, compRatio: 4 } });
+  assert.deepEqual(inst.readGrMeter(), { current: 0, peak: 0 });
+  for (const [midi, id] of [[48, 1], [55, 2], [60, 3]]) inst.event(on(midi, id, 120));
+  const buf = new Float32Array(9600);
+  inst.render(buf);
+  const m1 = inst.readGrMeter();
+  assert(m1.current > 1, 'GR meter current: ' + m1.current);
+  assert.equal(m1.current, inst.effects.comp.grDb);
+  assert(m1.peak >= m1.current, 'GR meter peak below current');
+  const m2 = inst.readGrMeter();
+  assert.equal(m2.current, m1.current);
+  assert.equal(m2.peak, m2.current, 'GR meter peak not cleared to current');
+  inst.setParams({ compOn: false });
+  assert.deepEqual(inst.readGrMeter(), { current: 0, peak: 0 });
+  console.log(JSON.stringify({ grMeter: m1 }));
+}
+
+// Mix controls (panel additions the units do not have): the
+// defaults sit exactly on the circuits' fixed blends, so explicit
+// 0.5 renders identically to the implicit default; moving a Mix
+// changes its stage's blend; vibrato (wet-only) ignores Chorus Mix.
+{
+  const base = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { phaserOn: true, chorusOn: true } });
+  assert.equal(base.effects.phaser.mix, 0.5);
+  assert.equal(base.effects.chorus.mix, 0.5);
+  const explicit = new ReedEpDSP({ springKernels, cabinetKernel,
+    params: { phaserOn: true, chorusOn: true, phaserMix: 0.5, chorusMix: 0.5 } });
+  for (const d of [base, explicit]) d.event(on(60, 1));
+  const a = new Float32Array(48000), b = new Float32Array(48000);
+  base.render(a);
+  explicit.render(b);
+  assert.deepEqual(b, a);
+  const render1 = params => {
+    const d = new ReedEpDSP({ springKernels, cabinetKernel, params });
+    d.event(on(60, 1));
+    const buf = new Float32Array(48000);
+    d.render(buf);
+    return buf;
+  };
+  assert.notDeepEqual(render1({ phaserOn: true, phaserMix: 0 }),
+    render1({ phaserOn: true }));
+  assert.notDeepEqual(render1({ chorusOn: true, chorusMix: 1 }),
+    render1({ chorusOn: true }));
+  assert.deepEqual(render1({ chorusOn: true, chorusMode: 'vibrato', chorusMix: 0 }),
+    render1({ chorusOn: true, chorusMode: 'vibrato' }));
+  console.log('Mix default-identity and vibrato assertions passed');
+}
+
+// CE-1 stereo output (2026-11-29): the unit's two jacks as drawn
+// -- mono jack = dry alone, stereo jack = wet alone (see
+// Ce1Chorus.tickStereo). Anchors: the split sums back to the mono
+// mix exactly (the mono mix IS the two components added, through
+// the jack's switch contact); each side equals its component at
+// its mono-mix level (L = the mix-0 render halved, R = the mix-1
+// render halved); stereo off duplicates the mono tick; vibrato
+// ignores the split (wet on both jacks).
+{
+  const N = 48000;
+  const drive = i => 0.2 * Math.sin(2 * Math.PI * 220 * i / 48000)
+    + 0.1 * Math.sin(2 * Math.PI * 1244 * i / 48000);
+  const mkChorus = patch => { const c = new Ce1Chorus(48000); Object.assign(c, patch); return c; };
+  const mono = mkChorus({}), split = mkChorus({ stereo: true }),
+    dryRef = mkChorus({ mix: 0 }), wetRef = mkChorus({ mix: 1 }),
+    offC = mkChorus({ stereo: false });
+  const pair = new Float64Array(2), pairOff = new Float64Array(2);
+  let maxSumErr = 0, maxLErr = 0, maxRErr = 0, maxDiff = 0, maxOffErr = 0;
+  for (let i = 0; i < N; i++) {
+    const x = drive(i);
+    const yMono = mono.tick(x);
+    split.tickStereo(x, pair);
+    offC.tickStereo(x, pairOff);
+    const yDry = dryRef.tick(x), yWet = wetRef.tick(x);
+    maxSumErr = Math.max(maxSumErr, Math.abs(pair[0] + pair[1] - yMono));
+    maxLErr = Math.max(maxLErr, Math.abs(pair[0] - yDry * 0.5));
+    maxRErr = Math.max(maxRErr, Math.abs(pair[1] - yWet * 0.5));
+    maxDiff = Math.max(maxDiff, Math.abs(pair[0] - pair[1]));
+    maxOffErr = Math.max(maxOffErr, Math.abs(pairOff[0] - yMono), Math.abs(pairOff[1] - yMono));
+  }
+  console.log(JSON.stringify({ ce1Stereo: { maxSumErr, maxLErr, maxRErr, maxDiff, maxOffErr } }));
+  assert.equal(maxSumErr, 0, 'CE-1 stereo split does not sum to the mono mix');
+  assert.equal(maxLErr, 0, 'CE-1 stereo L is not the dry component');
+  assert.equal(maxRErr, 0, 'CE-1 stereo R is not the wet component');
+  assert(maxDiff > 0.05, 'CE-1 stereo channels do not differ');
+  assert.equal(maxOffErr, 0, 'CE-1 stereo off is not the mono tick duplicated');
+  const vb = mkChorus({ mode: 'vibrato', stereo: true });
+  const vbMono = mkChorus({ mode: 'vibrato' });
+  const pv = new Float64Array(2);
+  let vbErr = 0;
+  for (let i = 0; i < N; i++) {
+    const x = drive(i);
+    vb.tickStereo(x, pv);
+    vbErr = Math.max(vbErr, Math.abs(pv[0] - vbMono.tick(x)), Math.abs(pv[1] - pv[0]));
+  }
+  assert.equal(vbErr, 0, 'CE-1 vibrato stereo is not wet on both jacks');
+  console.log('CE-1 stereo split assertions passed');
+}
+
+// DSP stereo path: with the chorus stereo off, renderStereo is
+// bit-identical to render() on both channels -- the try-out page
+// renders through this path now, so the mono sound must not move.
+// With it on, the channels are the two components (checked on the
+// bare path as L = the chorusMix-0 mono render halved, R = the
+// chorusMix-1 mono render halved), and the full downstream
+// (speaker + spring + EQ) stays finite, differs across channels,
+// and carries the spring tail in both channels after note-off.
+{
+  const mkDsp = params => {
+    const d = new ReedEpDSP({ springKernels, cabinetKernel, params });
+    d.event(on(60, 1, 95));
+    d.event(on(64, 2, 80));
+    return d;
+  };
+  const N = 48000;
+  const twin = params => {
+    const a = mkDsp(params), b = mkDsp(params);
+    const m = new Float32Array(N), l = new Float32Array(N), r = new Float32Array(N);
+    a.render(m);
+    b.renderStereo(l, r);
+    return { m, l, r };
+  };
+  const full = { speaker: true, reverbOn: true, reverbAmount: 0.8,
+    compOn: true, phaserOn: true, chorusOn: true, eqLow: 0.7, eqHigh: 0.3 };
+  const offRes = twin(full);
+  assert.deepEqual(offRes.l, offRes.m, 'renderStereo L (stereo off) differs from render()');
+  assert.deepEqual(offRes.r, offRes.m, 'renderStereo R (stereo off) differs from render()');
+  const onRes = twin({ chorusOn: true, chorusStereo: true });
+  const dryRes = twin({ chorusOn: true, chorusMix: 0 });
+  const wetRes = twin({ chorusOn: true, chorusMix: 1 });
+  let maxLR = 0, errL = 0, errR = 0;
+  for (let i = 0; i < N; i++) {
+    maxLR = Math.max(maxLR, Math.abs(onRes.l[i] - onRes.r[i]));
+    errL = Math.max(errL, Math.abs(onRes.l[i] - dryRes.m[i] * 0.5));
+    errR = Math.max(errR, Math.abs(onRes.r[i] - wetRes.m[i] * 0.5));
+  }
+  console.log(JSON.stringify({ dspStereo: { maxLR, errL, errR } }));
+  assert(maxLR > 0.02, 'DSP stereo channels do not differ');
+  assert.equal(errL, 0, 'DSP stereo L is not the dry component downstream');
+  assert.equal(errR, 0, 'DSP stereo R is not the wet component downstream');
+  const stFull = mkDsp({ ...full, chorusStereo: true });
+  const l = new Float32Array(N * 2), r = new Float32Array(N * 2);
+  stFull.renderStereo(l, r, 0, N);
+  stFull.event(off(1)); stFull.event(off(2));
+  stFull.renderStereo(l, r, N, N * 2);
+  assert(l.every(Number.isFinite) && r.every(Number.isFinite));
+  let tailL = 0, tailR = 0, diffFull = 0;
+  for (let i = N + 24000; i < N * 2; i++) {
+    tailL = Math.max(tailL, Math.abs(l[i])); tailR = Math.max(tailR, Math.abs(r[i]));
+  }
+  for (let i = 0; i < N; i++) diffFull = Math.max(diffFull, Math.abs(l[i] - r[i]));
+  console.log(JSON.stringify({ dspStereoFull: { diffFull, tailL, tailR } }));
+  assert(diffFull > 0.02, 'DSP stereo (full chain) channels do not differ');
+  assert(tailL > 1e-4 && tailR > 1e-4, 'spring tail missing from a stereo channel');
+  console.log('DSP stereo path assertions passed');
 }
 
 // Integration: all-off is an exact bypass; any stage on changes the
@@ -708,3 +921,37 @@ function effectsBench(run) {
 }
 for (let run = 0; run < 2; run++) effectsBench(run);
 console.log('Effects timing assertions passed');
+
+// Stereo worst case: the same load through renderStereo with the
+// chorus splitting (a second cabinet engine and a second output
+// EQ instance are live).
+function stereoBench(run) {
+  const instrument = new ReedEpDSP({ springKernels, cabinetKernel, params: {
+    speaker: true, reverbOn: true, tremoloOn: true, tremoloMode: 'optical',
+    compOn: true, phaserOn: true, chorusOn: true, chorusStereo: true, eqLow: 0.75, eqHigh: 0.25 } });
+  const outR = new Float32Array(128);
+  const times = [];
+  for (let block = -512; block < 3000; block++) {
+    const start = performance.now();
+    if (block % 128 === 0) {
+      instrument.event({ type: 'panic' });
+      instrument.event({ type: 'sustain', value: 127 });
+      for (let midi = 65; midi <= 96; midi++) instrument.event(on(midi, midi));
+    } else if (block % 4 === 0) {
+      const midi = 96 - ((block >> 2) & 15);
+      instrument.event(off(midi));
+      instrument.event(on(midi, midi));
+    }
+    instrument.renderStereo(out, outR);
+    if (block >= 0) times.push(performance.now() - start);
+    assert(out.every(Number.isFinite) && outR.every(Number.isFinite));
+    assert.equal(instrument.voices.filter(v => v.active).length, 32);
+  }
+  times.sort((a, b) => a - b);
+  const p99_ms = times[Math.ceil(times.length * .99) - 1];
+  console.log(JSON.stringify({ stereoAllOn: true, run, targetVoices: 32, rate: 48000, block: 128,
+    blocks: times.length, p99_ms, max_ms: times.at(-1), deadlineMisses: times.filter(t => t > 128 / 48).length }));
+  assert(p99_ms <= 128 / 48, 'Stereo DSP exceeded the p99 quantum deadline');
+}
+for (let run = 0; run < 2; run++) stereoBench(run);
+console.log('Stereo timing assertions passed');

@@ -6,7 +6,7 @@ import { readWav } from '../spring-alt/audioutil.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const lutDir = join(here, '..', '..', '..', '..', 'build', 'wurli-spring-alt', 'lut');
-const springKernels = ['030', '050', '085'].map(tag =>
+const springKernels = ['030', '050', '085', '100'].map(tag =>
   readWav(join(lutDir, `kernel_decay${tag}.wav`)).samples);
 const cabinetKernel = readWav(join(here, '..', '..', '..', '..',
   'build', 'wurli-speaker', 'lut', 'cabinet_ir.wav')).samples;

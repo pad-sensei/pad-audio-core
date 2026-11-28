@@ -13,11 +13,11 @@ const lutDir = join(root, 'build', 'wurli-spring-alt', 'lut');
 const outDir = join(here, '..', '..', 'assets', 'spring-lut');
 mkdirSync(outDir, { recursive: true });
 const manifest = {
-  source: 'build/wurli-spring-alt/lut/kernel_decay{030,050,085}.wav',
+  source: 'build/wurli-spring-alt/lut/kernel_decay{030,050,085,100}.wav',
   format: 'float32 LE, mono, 48000 Hz, no header',
   files: {},
 };
-for (const tag of ['030', '050', '085']) {
+for (const tag of ['030', '050', '085', '100']) {
   const { rate, samples } = readWav(join(lutDir, `kernel_decay${tag}.wav`));
   if (rate !== 48000) throw new Error('unexpected rate ' + rate);
   const buf = Buffer.alloc(samples.length * 4);

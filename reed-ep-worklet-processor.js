@@ -6,6 +6,7 @@ class ReedEpProcessor extends AudioWorkletProcessor {
     if (sampleRate !== REED_EP_RATE) throw new Error('リード EP requires 48 kHz');
     const { speaker, params, events = [], springKernels, cabinetKernel } = options.processorOptions || {};
     this.dsp = new ReedEpDSP({ speaker, params, springKernels, cabinetKernel });
+    this.grBlocks = 0;
     // Initial events support offline hosts without a MessagePort startup race.
     this.events = events.slice().sort((a, b) => a.frame - b.frame);
     this.port.onmessage = ({ data }) => {
@@ -27,18 +28,35 @@ class ReedEpProcessor extends AudioWorkletProcessor {
     };
   }
   process(_inputs, [channels]) {
-    const out = channels[0];
-    if (!out) return true;
+    const outL = channels[0];
+    if (!outL) return true;
+    // The DSP renders the stereo pair directly: with the CE-1
+    // chorus's stereo mode on, the channels genuinely differ
+    // (dry left, wet right); every other configuration is the
+    // mono render duplicated, bit-identical. A single-channel
+    // output falls back to the mono render, which is the pair's
+    // left signal.
+    const outR = channels[1] || null;
+    const render = outR
+      ? (from, to) => this.dsp.renderStereo(outL, outR, from, to)
+      : (from, to) => this.dsp.render(outL, from, to);
     let offset = 0;
-    while (this.events.length && this.events[0].frame < currentFrame + out.length) {
+    while (this.events.length && this.events[0].frame < currentFrame + outL.length) {
       const event = this.events.shift();
       const next = Math.max(offset, event.frame - currentFrame);
-      this.dsp.render(out, offset, next);
+      render(offset, next);
       this.dsp.event(event);
       offset = next;
     }
-    this.dsp.render(out, offset);
-    for (let i = 1; i < channels.length; i++) channels[i].set(out);
+    render(offset, outL.length);
+    for (let i = 2; i < channels.length; i++) channels[i].set(outL);
+    // GR meter feed for the page (read-only): the dbx 160 stage's
+    // current/peak gain reduction, posted every 8 blocks (~21 ms).
+    if (++this.grBlocks >= 8) {
+      this.grBlocks = 0;
+      const { current, peak } = this.dsp.readGrMeter();
+      this.port.postMessage({ type: 'grMeter', current, peak });
+    }
     return true;
   }
 }

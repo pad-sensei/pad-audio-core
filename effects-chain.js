@@ -14,6 +14,11 @@
 //   eq.configure({ eqLow: 0.5, eqHigh: 0.5 });  // REED_EP_PARAMS keys
 //   y = eq.tick(effects.tick(x));               // per sample
 //
+// Stereo hosts call effects.tickStereo(x, pair) instead: the CE-1
+// stage can split the line into the unit's two jacks (dry / wet,
+// see Ce1Chorus.tickStereo); every other configuration returns
+// the mono tick on both sides.
+//
 // Fixed order comp -> phaser -> chorus. In the reed EP the chain is
 // inserted post-tremolo and its output feeds both the cabinet and
 // the spring send (pedals in front of the amp); the module itself is
@@ -49,6 +54,112 @@ class OnePole {
 
 export { OnePole };
 
+// ---------------------------------------------------------------------
+// x4 oversampling for the two modulation stages (internal rate
+// 192 kHz at the 48 kHz host rate). Both are phase/delay processors
+// whose character lives in the top octave, and at the host rate the
+// discrete-time forms depart from the circuits there, in opposite
+// directions (measured 2026-11-29, fxdiag/diagA2 + diagB2):
+//  - CE-1: the wet path's lowpasses are bilinear/RBJ forms that dive
+//    to zero at the host Nyquist, where the analog RC poles are only
+//    7-23 dB down. Against the same model run at 192 kHz, the 48 kHz
+//    wet measures -3.5 dB at 12 kHz, -10..-12 dB at 16 kHz and
+//    -28..-38 dB at 20 kHz (frozen clock), and the swept wet loses
+//    5 dB (12-16 kHz) to 9 dB (16-20 kHz) of band energy — the top
+//    octave of the wet, i.e. the comb's shimmer, is missing.
+//  - Phase 90: the bilinear allpass phase runs ahead of the analog
+//    prototype and the R28 loop carried a one-sample delay the
+//    circuit does not have; together they leave the output
+//    +1.5..+4 dB too bright above 14 kHz at every sweep position
+//    and the top notch shallow and displaced (-12.3 dB measured
+//    against the analog -16.6 dB at fc = 3 kHz).
+// Running both stages at x4 makes their filters and phase law track
+// the circuits (residual < ~0.5 dB to 20 kHz); the phaser also
+// solves its feedback loop without the delay (see the class
+// comment). The resampler pair is a 129-tap Kaiser-windowed sinc
+// (cutoff 22 kHz at the internal rate, >50 dB image/fold rejection,
+// flat to 20 kHz — a first 65-tap version still cost -1.1 dB at
+// 18 kHz and -5.3 dB at 20 kHz in its transition band) and adds a
+// constant 32 host samples (0.67 ms) of latency inside each
+// oversampled stage. The chorus's dry path is not resampled and
+// stays sample-exact.
+// ---------------------------------------------------------------------
+const FX_OS = 4;
+class FxResamplerPair {
+  constructor(iRate) {
+    const N = 129, half = (N - 1) / 2;
+    const fc = 22000 / iRate; // cycles per internal sample
+    const beta = 6.0;
+    const i0 = x => {
+      let s = 1, t = 1;
+      for (let k = 1; k < 26; k++) { t *= (x * x) / (4 * k * k); s += t; }
+      return s;
+    };
+    const den = i0(beta);
+    this.h = new Float64Array(N);
+    let sum = 0;
+    for (let i = 0; i < N; i++) {
+      const m = i - half;
+      const sinc = m === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * m) / (Math.PI * m);
+      const r = m / half;
+      const w = i0(beta * Math.sqrt(Math.max(0, 1 - r * r))) / den;
+      this.h[i] = sinc * w;
+      sum += this.h[i];
+    }
+    const scale = FX_OS / sum; // interpolator: polyphase branches sum to 1
+    for (let i = 0; i < N; i++) this.h[i] *= scale;
+    this.half = half;
+    this.xs = [];      // host-rate input history, oldest first
+    this.xBase = 0;    // host index of xs[0]
+    this.nIn = 0;      // host inputs received
+    this.ws = [];      // internal-rate history, oldest first
+    this.wBase = 0;    // internal index of ws[0]
+    this.mIn = 0;      // internal samples received
+    this.kOut = 0;     // next host index to emit from the decimator
+  }
+  reset() {
+    this.xs.length = 0; this.xBase = 0; this.nIn = 0;
+    this.ws.length = 0; this.wBase = 0; this.mIn = 0; this.kOut = 0;
+  }
+  // Push one host sample; returns the 4 internal samples that become
+  // computable (internal times 4n-half-3 .. 4n-half for input n).
+  pushIn(x) {
+    this.xs.push(x);
+    if (this.xs.length > 40) { this.xs.shift(); this.xBase++; }
+    const n = this.nIn++;
+    const out = [0, 0, 0, 0];
+    for (let j = 0; j < FX_OS; j++) {
+      const m = 4 * n - this.half - 3 + j;
+      let s = 0;
+      for (let i = -this.half; i <= this.half; i++) {
+        const jj = m - i;
+        if (jj < 0 || jj % FX_OS !== 0) continue;
+        const k = jj / FX_OS - this.xBase;
+        if (k >= 0 && k < this.xs.length) s += this.h[i + this.half] * this.xs[k];
+      }
+      out[j] = s;
+    }
+    return out;
+  }
+  // Push one internal sample; returns the decimated host sample when
+  // one becomes computable, else null. Host sample k is centred on
+  // internal time 4k, so the pair's net latency is 32 host samples.
+  pushOut(w) {
+    this.ws.push(w);
+    if (this.ws.length > 145) { this.ws.shift(); this.wBase++; }
+    const m = this.mIn++;
+    if (4 * this.kOut + this.half > m) return null;
+    const c = 4 * this.kOut - this.wBase;
+    let s = 0;
+    for (let i = -this.half; i <= this.half; i++) {
+      const idx = c - i;
+      if (idx >= 0 && idx < this.ws.length) s += this.h[i + this.half] * this.ws[idx];
+    }
+    this.kOut++;
+    return s / FX_OS;
+  }
+}
+
 // Phase 90 JFET variable resistance, both Shichman-Hodges regions
 // (DAFx-24, Giampiccolo et al., eqs. (11)/(14)-(16), and the
 // authors' reference code nJFETresistanceApprox.m). Device
@@ -73,19 +184,20 @@ const JFET_VP = -2.021;
 const JFET_IS0 = 5.367e-3;
 const JFET_LAMBDA = 4e-3;
 const JFET_BETA = 2 * JFET_IS0 / JFET_VP ** 2; // 2*IS0/Vp^2
-export function jfetChannelResistance(vgs, vds) {
-  const vov = vgs - JFET_VP;
+export function jfetChannelResistance(vgs, vds, vp = JFET_VP) {
+  const vov = vgs - vp;
   if (vov <= 0) return 20e6; // cut off
   const a = Math.abs(vds);
-  if (a <= vov) return Math.min(20e6, Math.max(50, 1 / (JFET_BETA * (vov - a / 2))));
-  const isat = JFET_IS0 * (1 - vgs / JFET_VP) ** 2 * (1 + JFET_LAMBDA * a);
+  const beta = vp === JFET_VP ? JFET_BETA : 2 * JFET_IS0 / vp ** 2;
+  if (a <= vov) return Math.min(20e6, Math.max(50, 1 / (beta * (vov - a / 2))));
+  const isat = JFET_IS0 * (1 - vgs / vp) ** 2 * (1 + JFET_LAMBDA * a);
   return Math.min(20e6, Math.max(50, a / isat));
 }
 
 export class Phase90Phaser {
   // Allpass stages: C = 47 nF, R = 24 kohm in parallel with the
   // JFET channel, unity-gain op-amp buffers (R3 = R4 = 10 kohm).
-  // Each stage is (sRC - 1)/(sRC + 1); it is integrated through its
+  // Each stage is (1 - sRC)/(1 + sRC); it is integrated through its
   // physical state, the capacitor voltage Vx, with y = 2*Vx - u.
   // The state equation is C*dVx/dt = (u - Vx)/R_eff, so the voltage
   // across the R//JFET branch is (u - Vx) — in the unit the JFET
@@ -156,19 +268,64 @@ export class Phase90Phaser {
   // stage of measured gain -1.788 (Faust, from ngspice), inverting
   // like the unit.
   // The unit's only panel control is Rate; the model additionally
-  // exposes the stage count (2/4/6, default 4 = the unit) and the
-  // R28 feedback (default on = block logo) for experimentation.
+  // exposes the stage count (2/4/6, default 4 = the unit), the
+  // R28 feedback (default on = block logo), and a Mix control
+  // (2026-11-29: a deliberate panel addition the unit does not
+  // have, kept because it is useful in practice; its default 0.5
+  // is exactly the summing amplifier's equal dry/wet blend, so
+  // the default sound is the circuit's).
+  // Oversampling (2026-11-29): the stage runs internally at x4 the
+  // host rate (see the FxResamplerPair note). At 48 kHz the bilinear
+  // stages' phase runs ahead of the analog prototype in the top
+  // octave and the output measured +1.5..+4 dB bright above 14 kHz
+  // with the top notch shallow; at x4 the frozen responses track
+  // the analog node equations to < ~0.5 dB through 20 kHz. The R28
+  // loop is also solved exactly below: given the stage states, each
+  // stage's output is affine in its input (y = alpha*u + beta), so
+  // the loop equation from the resonance fix — y2 = (2+g)Vx - u -
+  // g*yLast with Vx = (y2_pre + u)/2 — is a scalar linear equation
+  // in y2 once the downstream stages are composed into yLast =
+  // P*y2 + Q. The previous form applied the feedback with the last
+  // stage's previous-sample output, a one-sample loop delay the
+  // circuit does not have (worth up to ~3.6 dB of response error at
+  // 8-14 kHz at the host rate).
+  //
+  // Stage mismatch (2026-11-29): until now all four stages shared
+  // one C, one R and one fitted JFET, so the four stage corners
+  // coincided exactly and the composite notches sat at the exact
+  // harmonic positions of a single corner, evenly deep — a
+  // regularity no physical unit has. The pedal's four 2N5952s are
+  // unmatched commodity devices (the datasheet's VGS(off) spread
+  // is -1.3 to -3.5 V across a batch) and its 47 nF capacitors are
+  // period film parts. Each stage now carries a fixed, documented
+  // spread: C within +/-5%, and Vp within +/-0.03 V of the fitted
+  // device — small, because the four devices in one unit are
+  // same-batch parts and the unit's bias trim absorbs the batch
+  // offset; what remains is the relative spread, and at the sweep
+  // bottom (vov ~ 0.02 V) even +/-0.03 V is plainly audible in
+  // how the stages wake up one by one. (A first pass at
+  // +/-0.08 V spread the bottom corners ~3x apart and smeared
+  // the sweep's bottom away — beyond what a trimmed unit does.)
+  // The notch frequencies and depths become slightly uneven, as
+  // in a unit. The spreads are constants, not per-load randomness,
+  // so renders stay reproducible.
+  // Per-stage spread (see the mismatch note above): Vp offsets in
+  // volts against the fitted device, C as a factor of 47 nF.
+  static VP_SPREAD = [0.00, -0.03, 0.02, -0.01, 0.03, -0.02];
+  static C_SPREAD = [1.00, 0.96, 1.04, 0.98, 1.02, 0.97];
   constructor(rate) {
     this.rate = rate;
+    this.iRate = rate * FX_OS;
     this.rateHz = 0.5;
     this.stages = 4;
     this.feedback = true;
+    this.mix = 0.5;
     this.phase = 0;
-    this.hpIn = new OnePole(rate, 33, true);
-    this.hpOut = new OnePole(rate, 22.6, true);
+    this.hpIn = new OnePole(this.iRate, 33, true);
+    this.hpOut = new OnePole(this.iRate, 22.6, true);
     this.vx = [0, 0, 0, 0, 0, 0];
     this.uPrev = [0, 0, 0, 0, 0, 0];
-    this.yLastPrev = 0;
+    this.rs = new FxResamplerPair(this.iRate);
   }
   reset() {
     this.phase = 0;
@@ -176,7 +333,7 @@ export class Phase90Phaser {
     this.hpOut.reset();
     this.vx.fill(0);
     this.uPrev.fill(0);
-    this.yLastPrev = 0;
+    this.rs.reset();
   }
   gateVoltage() {
     // VG = 3.25 + 0.15*tri65(phase) in gate volts, returned as Vgs
@@ -188,29 +345,61 @@ export class Phase90Phaser {
     const tri = p < 0.65 ? -1 + 2 * (p / 0.65) : 1 - 2 * ((p - 0.65) / 0.35);
     return 3.25 + 0.15 * tri - 5.1;
   }
-  tick(x) {
-    this.phase += this.rateHz / this.rate;
+  tickInternal(x) {
+    this.phase += this.rateHz / this.iRate;
     if (this.phase >= 1) this.phase -= 1;
     const vgs = this.gateVoltage();
     let u = this.hpIn.tick(x);
     const dry = u;
     const n = this.stages;
+    const g = 10 / 24;
+    // Affine stage coefficients from the current states. The JFET
+    // resistance keeps the established explicit evaluation (the
+    // previous internal sample's branch voltage).
+    const alpha = [], beta = [], q = [];
     for (let k = 0; k < n; k++) {
-      const rJ = jfetChannelResistance(vgs, this.uPrev[k] - this.vx[k]);
+      const rJ = jfetChannelResistance(vgs, this.uPrev[k] - this.vx[k],
+        JFET_VP + Phase90Phaser.VP_SPREAD[k]);
       const rEff = 24000 * rJ / (24000 + rJ);
-      const q = 2 * this.rate * rEff * 47e-9;
-      const vx = (u + this.uPrev[k] - (1 - q) * this.vx[k]) / (1 + q);
-      let y = 2 * vx - u;
-      if (k === 1 && this.feedback) y += (10 / 24) * (vx - this.yLastPrev); // R28 node injection: (2+g)Vx - u - g*y4
-      this.vx[k] = vx;
-      this.uPrev[k] = u;
-      u = y;
-      if (k === n - 1) this.yLastPrev = y;
+      q[k] = 2 * this.iRate * rEff * 47e-9 * Phase90Phaser.C_SPREAD[k];
+      alpha[k] = (1 - q[k]) / (1 + q[k]);
+      beta[k] = 2 * (this.uPrev[k] - (1 - q[k]) * this.vx[k]) / (1 + q[k]);
+    }
+    // Compose the stages after stage 2 (index 1) into yLast =
+    // P*y2 + Q and solve the R28 loop equation for y2.
+    let y2 = null;
+    if (this.feedback && n >= 2) {
+      let P = 1, Q = 0;
+      for (let k = 2; k < n; k++) { Q = alpha[k] * Q + beta[k]; P = alpha[k] * P; }
+      const u2in = alpha[0] * u + beta[0]; // stage 1 output = stage 2's input
+      const num = (alpha[1] + g * (alpha[1] + 1) / 2) * u2in
+        + beta[1] * (1 + g / 2) - g * Q;
+      y2 = num / (1 + g * P);
+    }
+    let inp = u;
+    for (let k = 0; k < n; k++) {
+      const yPre = alpha[k] * inp + beta[k];
+      const y = (k === 1 && y2 !== null) ? y2 : yPre;
+      this.vx[k] = (yPre + inp) / 2;
+      this.uPrev[k] = inp;
+      inp = y;
     }
     // The output stage is the pedal's PNP summing amplifier:
     // -(dry + wet)/2 through equal resistors, times the stage's
-    // measured gain of 1.788; it inverts, like the unit.
-    return this.hpOut.tick(-1.788 * 0.5 * (dry + u));
+    // measured gain of 1.788; it inverts, like the unit. The Mix
+    // control scales the two feeds around that equal blend
+    // (coefficients 2(1-m) and 2m, both exactly 1 at the default
+    // m = 0.5, so the default output is bit-identical).
+    return this.hpOut.tick(-1.788 * 0.5 * (2 * (1 - this.mix) * dry + 2 * this.mix * inp));
+  }
+  tick(x) {
+    const subs = this.rs.pushIn(x);
+    let out = 0;
+    for (let j = 0; j < FX_OS; j++) {
+      const v = this.rs.pushOut(this.tickInternal(subs[j]));
+      if (v !== null) out = v;
+    }
+    return out;
   }
 }
 
@@ -263,20 +452,86 @@ const CE1_PERIOD_PER_V = 11 / 11.3; // us per volt, to 16 us at 10.8 V
 const CE1_PERIOD_MID_US = (1e6 / BBD_CLOCK_HI + 1e6 / BBD_CLOCK_LO) / 2;
 const CE1_PERIOD_HALF_US = (1e6 / BBD_CLOCK_LO - 1e6 / BBD_CLOCK_HI) / 2;
 
+// CE-1 input stage and BBD saturation (2026-11-29). Until now the
+// chorus was linear end to end: the signal reached the chip
+// through ideal filters and the dry path was the untouched digital
+// input. The unit is not built that way. Everything — dry
+// included — passes the input amplifier (IC-1, a TA7136 preamp IC
+// behind the level control and the high/low sensitivity switch;
+// the electronic bypass keeps it in circuit), and the MN3002
+// itself is a saturating device (datasheet THD 0.4% typ) whose
+// input the peak-level lamp watches: the lamp lights when the
+// BBD input exceeds 3 Vp-p (service notes §2-2). On a dark source
+// like the reed EP, that saturation is also the only mechanism
+// that puts energy ABOVE the source's own band into the wet —
+// harmonics of the pre-emphasised band, swept by the comb —
+// which is where the unit's sparkle on such a source comes from;
+// a linear wet can only attenuate what is already there. The
+// stage therefore runs in volts:
+//   CE1_PREAMP_V — volts at IC-1's output per unit of the
+//     dimensionless line signal, with the LEVEL control's
+//     default position folded in. IC-1 itself is a gain of 48
+//     (34 dB; R11 470 kohm against R12 10 kohm, the low cut near
+//     34 Hz from C07 in its feedback divider) — the unit's
+//     working signal level is volts, not the input's millivolts:
+//     the dry leaves through a ~1/10 tap (R47/R49) and the wet
+//     branch through the R13/R15 divider's 0.3125, and the
+//     output stage makes both back up, so in this normalised
+//     chain the tap and the makeup cancel and what the constant
+//     carries is the operating point. It is calibrated once so
+//     the standard pedal_chords phrase peaks at 1.5 V at the
+//     chip feed, the peak-lamp point (measured with
+//     ce1-calibrate.mjs); IC-1's output then peaks at 4.4 V on
+//     that phrase, as the circuit's own levels imply.
+//   IC-1 — a soft saturation at +/-11 V, the output swing of a
+//     1458/7136-class device on the unit's +/-13/+14 V rails,
+//     behind the 34 Hz feedback-divider highpass. At the
+//     calibrated operating point it softens the single hottest
+//     peak by just under 1 dB and ordinary peaks by much less —
+//     on the dry path too, as the unit's does; there is no
+//     clean dry in this unit.
+//   BBD — Vs = 1.8 V in Vs*tanh(v/Vs), solved so the law passes
+//     the datasheet's 0.4% THD at a 0.4 V peak sine (the nominal
+//     test level's order) and reaches ~5% THD with -1.3 dB of
+//     fundamental compression at the 1.5 V peak-lamp point —
+//     the edge of the chip's clean range, by construction.
+// Not modelled, deliberately: a compander — the service notes'
+// parts list contains none (noise handling is the Q12 noise
+// killer, a FET shunt that conducts when IC-1's output falls
+// below 10 mV); BBD noise (the unit's S/N is 60 dB, 75 dB with
+// the killer — a hiss floor, not the character at issue); and
+// clock feedthrough, which the Q10 filter exists to remove.
+// Checked and eliminated in the same audit (2026-11-29): the x4
+// resampler pair as a dulling suspect — its loopback measures
+// flat within +/-0.01 dB to 19 kHz; and the post-BBD network's
+// follower-feedback ladder as an EQ suspect — a nodal analysis
+// of the drawn ladder (R41/C26, R42/C28, R43/C29, R44/C27 with
+// Q10 as a unity follower) is darker than the one-pole cascade
+// at 2-6 kHz and brighter only above 12 kHz, where the wet is
+// already 20+ dB down, and the cascade is the closer match to
+// the simulator's own wet anchor (-3 dB near 4.5 kHz). The
+// cascade stays.
+const CE1_PREAMP_V = 15.30;
+const CE1_RAIL_V = 11;
+const CE1_BBD_VS = 1.8;
+const ce1Ic1Saturate = v => CE1_RAIL_V * Math.tanh(v / CE1_RAIL_V);
+const ce1BbdSaturate = v => CE1_BBD_VS * Math.tanh(v / CE1_BBD_VS);
+
 class Ce1PreEmphasis {
   // The CE-1's pre-BBD shelf: R13 (22 kohm) with C08 (6.8 nF)
   // across it, over R15 (10 kohm). Exact network gain is
   // 0.3125*(1 + s/wz)/(1 + s/wp) with the zero at
   // 1/(2*pi*R13*C08) = 1064 Hz and the pole at
-  // 1/(2*pi*(R13||R15)*C08) = 3405 Hz. Normalised to unity at DC
-  // (the divider's 0.3125 low-frequency gain belongs to the unit's
-  // level bookkeeping, already carried by the wet-gain
-  // normalisation), and written as A - (A - 1)/(1 + s/wp) with
-  // A = wp/wz = (R13 + R15)/R15 = 3.2, so it reuses the shared
-  // one-pole primitive for the pole.
+  // 1/(2*pi*(R13||R15)*C08) = 3405 Hz, written as
+  // 0.3125*(A - (A - 1)/(1 + s/wp)) with A = wp/wz =
+  // (R13 + R15)/R15 = 3.2, so it reuses the shared one-pole
+  // primitive for the pole. The 0.3125 is kept, not normalised
+  // away: it is the wet branch's share of IC-1's output in the
+  // circuit's own level structure (see the CE1_PREAMP_V note),
+  // and the wet return divides it back out.
   constructor(rate) { this.lp = new OnePole(rate, 3405, false); }
   reset() { this.lp.reset(); }
-  tick(x) { return 3.2 * x - 2.2 * this.lp.tick(x); }
+  tick(x) { return 0.3125 * (3.2 * x - 2.2 * this.lp.tick(x)); }
 }
 
 export class Ce1Chorus {
@@ -333,31 +588,59 @@ export class Ce1Chorus {
   // chip's -6 dB insertion loss (Roland drawing: 4 Vpp in, 2 Vpp
   // out) is made up in the CE-1's output stage, so the wet gain is
   // unity at low frequencies and the chorus mix is dry + wet at
-  // equal level. Not modelled: the Q12 noise killer and the stereo
-  // second output. The chain is mono.
+  // equal level. Not modelled: the Q12 noise killer. The stereo
+  // second output is modelled as the unit's two-jack split (see
+  // tickStereo below); the tick() above remains the mono jack
+  // with the stereo jack empty, i.e. the mix itself.
+  // Oversampling (2026-11-29): the wet chain — shelf, pre-filter,
+  // BBD, post network — runs internally at x4 the host rate (see
+  // the FxResamplerPair note). At 48 kHz the bilinear/RBJ lowpasses
+  // dive to zero at the host Nyquist where the circuit's RC poles
+  // are only part-way down, and the frozen-clock wet measured
+  // -3.5 dB at 12 kHz to -31 dB at 20 kHz against the same model at
+  // 192 kHz; the FIFO's 256 ticks and the clock law are unchanged,
+  // so the delay law and the pitch trajectory are the chip's own.
+  // The chorus's dry path is added at the host rate, unresampled.
+  // The resampler pair adds a constant 32 host samples (0.67 ms)
+  // to the wet path only.
+  // Input stage (2026-11-29): the chain runs in volts through
+  // the IC-1 model and the BBD saturation law, in the circuit's
+  // own level structure (see the CE1_PREAMP_V note above), and
+  // the dry path passes the same input amplifier at the host
+  // rate — in the unit there is no clean dry: the split happens
+  // after the preamp, at a node running at several volts.
   constructor(rate) {
     this.rate = rate;
+    this.iRate = rate * FX_OS;
     this.mode = 'chorus';
     this.intensity = 0.4;
     this.depth = 1;
+    this.mix = 0.5;
+    this.stereo = false;
+    this.dw = new Float64Array(2); // scratch: [dry, wet] components
     this.vibRateHz = 5.5;
     this.vibDepth = 0.5;
-    this.shelf = new Ce1PreEmphasis(rate);
-    this.pre = new BiquadLowpass(rate, 8000);
+    this.shelf = new Ce1PreEmphasis(this.iRate);
+    this.pre = new BiquadLowpass(this.iRate, 8000);
     // Post-BBD lowpass network, one one-pole per documented R/C
     // pair, in signal order: R41/C26, R42/C28, R43/C29, R44/C27.
     this.post = [1539.5, 23405, 10610.3, 22574]
-      .map(fc => new OnePole(rate, fc, false));
+      .map(fc => new OnePole(this.iRate, fc, false));
     this.fifo = new Float32Array(BBD_STAGES);
     this.write = 0;
     this.held = 0;
     this.clockPhase = 0;
     this.lfoPhase = 0;
     this.prePrev = 0;
+    this.preampHp = new OnePole(this.iRate, 34, true);
+    this.preampHpDry = new OnePole(rate, 34, true);
+    this.rs = new FxResamplerPair(this.iRate);
   }
   reset() {
     this.shelf.reset();
     this.pre.reset();
+    this.preampHp.reset();
+    this.preampHpDry.reset();
     for (const p of this.post) p.reset();
     this.fifo.fill(0);
     this.write = 0;
@@ -365,6 +648,7 @@ export class Ce1Chorus {
     this.clockPhase = 0;
     this.lfoPhase = 0;
     this.prePrev = 0;
+    this.rs.reset();
   }
   clockHz() {
     if (this.mode === 'vibrato') {
@@ -378,14 +662,15 @@ export class Ce1Chorus {
     if (vc < CE1_CTL_CLAMP_V) vc = CE1_CTL_CLAMP_V; // D05
     return 1e6 / (CE1_PERIOD_MIN_US + (vc - CE1_CTL_CLAMP_V) * CE1_PERIOD_PER_V);
   }
-  tick(x) {
+  tickWetInternal(x) {
     const rateHz = this.mode === 'vibrato' ? this.vibRateHz
       : 0.42 * (3.0 / 0.42) ** this.intensity;
-    this.lfoPhase += rateHz / this.rate;
+    this.lfoPhase += rateHz / this.iRate;
     if (this.lfoPhase >= 1) this.lfoPhase -= 1;
     const fClk = this.clockHz();
-    const preOut = this.pre.tick(this.shelf.tick(x));
-    const step = fClk / this.rate;
+    const vPre = ce1Ic1Saturate(this.preampHp.tick(x * CE1_PREAMP_V));
+    const preOut = this.pre.tick(this.shelf.tick(vPre));
+    const step = fClk / this.iRate;
     const prevPhase = this.clockPhase;
     this.clockPhase += step;
     const ticks = Math.floor(this.clockPhase);
@@ -393,14 +678,82 @@ export class Ce1Chorus {
       const frac = Math.min(1, Math.max(0, (j + 1 - prevPhase) / step));
       const v = this.prePrev + (preOut - this.prePrev) * frac;
       this.held = this.fifo[this.write];
-      this.fifo[this.write] = v;
+      this.fifo[this.write] = ce1BbdSaturate(v);
       this.write = (this.write + 1) & 255;
     }
     this.clockPhase -= ticks;
     this.prePrev = preOut;
     let wet = this.held;
     for (const p of this.post) wet = p.tick(wet);
-    return this.mode === 'vibrato' ? wet : x + wet;
+    return wet / (CE1_PREAMP_V * 0.3125);
+  }
+  // One sample, split into the unit's two output components:
+  // dw[0] = the dry component, dw[1] = the wet component, each at
+  // the level it carries in the mono mix (before the Mix scaling).
+  // The dry is computed only in chorus mode, exactly as the mono
+  // tick always has: in vibrato the dry path is not ticked, so
+  // its filter state does not advance.
+  tickDryWet(x) {
+    const subs = this.rs.pushIn(x);
+    let wet = 0;
+    for (let j = 0; j < FX_OS; j++) {
+      const v = this.rs.pushOut(this.tickWetInternal(subs[j]));
+      if (v !== null) wet = v;
+    }
+    this.dw[1] = wet;
+    if (this.mode !== 'vibrato') {
+      this.dw[0] = ce1Ic1Saturate(this.preampHpDry.tick(x * CE1_PREAMP_V)) / CE1_PREAMP_V;
+    }
+    return this.dw;
+  }
+  tick(x) {
+    const dw = this.tickDryWet(x);
+    // Chorus output: dry + wet at equal level (the unit's fixed
+    // blend). The Mix control (2026-11-29: a deliberate panel
+    // addition the unit does not have, like Chorus Depth) scales
+    // the two around that blend -- coefficients 2(1-m) and 2m,
+    // both exactly 1 at the default m = 0.5, so the default
+    // output is bit-identical. Vibrato is wet-only by definition
+    // and ignores Mix. The dry passes the input amplifier first
+    // (see the input-stage note): at ordinary levels it comes
+    // back unchanged to ~0.02 dB.
+    if (this.mode === 'vibrato') return dw[1];
+    return 2 * (1 - this.mix) * dw[0] + 2 * this.mix * dw[1];
+  }
+  // Stereo output (2026-11-29): the unit's own two-jack
+  // arrangement, as drawn (Roland service notes, circuit diagram;
+  // part values as read by the Swell Amps schematic simulator;
+  // the same split is documented for Universal Audio's licensed
+  // CE-1 model as its "classic mode (L=direct, R=delay)"). The
+  // DRY signal -- IC-1's output through the R47/R49 ~1/10 tap,
+  // R52 and R91, against the R51 load -- feeds the MONO jack.
+  // The WET signal -- C30, R48, R90 and the Q13 effect switch,
+  // against the R54 load, through R92 -- feeds the STEREO jack.
+  // The stereo jack's switch contact joins the wet to the mono
+  // jack when nothing is plugged into it, and that joining IS
+  // the mono mix above (R91 and R92 mix the two equally at the
+  // jack). So with both jacks in use the mono jack carries the
+  // dry alone and the stereo jack the wet alone; the spread is
+  // the dry in one amplifier and the modulated copy in the
+  // other, the JC-120 arrangement this circuit came from. The
+  // CE-1 has no inverted-wet second output -- the dry +/- wet
+  // pair belongs to later Boss stereo choruses, not to this
+  // unit. Here out[0] is the mono jack and out[1] the stereo
+  // jack, each component at the level it carries in the mono
+  // mix, the panel Mix scaling the two sides around that (both
+  // unity at the default). Vibrato keeps its established law
+  // (wet only) on both jacks: its direct cut is upstream of the
+  // split, so there is no dry component to separate.
+  tickStereo(x, out) {
+    if (this.stereo && this.mode === 'chorus') {
+      const dw = this.tickDryWet(x);
+      out[0] = 2 * (1 - this.mix) * dw[0];
+      out[1] = 2 * this.mix * dw[1];
+      return;
+    }
+    const y = this.tick(x);
+    out[0] = y;
+    out[1] = y;
   }
 }
 
@@ -432,6 +785,7 @@ export class Dbx160Compressor {
   reset() {
     this.ms = 0;
     this.grDb = 0;
+    this.grPeakDb = 0;
     this.attackStepDb = 0;
   }
   tick(x) {
@@ -448,6 +802,9 @@ export class Dbx160Compressor {
       this.grDb = Math.max(target, this.grDb - 120 / this.rate);
       if (target <= 0) this.attackStepDb = 0;
     }
+    // GR meter readout state (display only; never feeds the audio
+    // path): the peak gain reduction since the host last read it.
+    if (this.grDb > this.grPeakDb) this.grPeakDb = this.grDb;
     return x * 10 ** ((this.outputGainDb - this.grDb) / 20);
   }
 }
@@ -472,12 +829,27 @@ export class ReedEpEffects {
       if (n === 2 || n === 4 || n === 6) this.phaser.stages = n;
     }
     if ('phaserR28' in p) this.phaser.feedback = !!p.phaserR28;
+    if ('phaserMix' in p) this.phaser.mix = p.phaserMix;
     if ('chorusOn' in p) this.chorusOn = !!p.chorusOn;
     if ('chorusMode' in p) this.chorus.mode = p.chorusMode;
     if ('chorusInt' in p) this.chorus.intensity = p.chorusInt;
     if ('chorusDepth' in p) this.chorus.depth = p.chorusDepth;
+    if ('chorusMix' in p) this.chorus.mix = p.chorusMix;
+    if ('chorusStereo' in p) this.chorus.stereo = !!p.chorusStereo;
     if ('vibRate' in p) this.chorus.vibRateHz = p.vibRate;
     if ('vibDepth' in p) this.chorus.vibDepth = p.vibDepth;
+  }
+  // Read-only GR meter readout for the dbx 160 stage, mirroring the
+  // unit's gain-reduction meter: the current gain reduction and the
+  // peak since the previous read, in dB. Reading clears the peak
+  // (it restarts from the current value). While the compressor is
+  // off the readout is zero and the peak is not consumed. Display
+  // only -- no parameter is added and nothing here affects audio.
+  readGrMeter() {
+    if (!this.compOn) return { current: 0, peak: 0 };
+    const meter = { current: this.comp.grDb, peak: this.comp.grPeakDb };
+    this.comp.grPeakDb = this.comp.grDb;
+    return meter;
   }
   reset() {
     this.comp.reset();
@@ -489,6 +861,25 @@ export class ReedEpEffects {
     if (this.phaserOn) x = this.phaser.tick(x);
     if (this.chorusOn) x = this.chorus.tick(x);
     return x;
+  }
+  // True while the chain's output is a genuine stereo pair: the
+  // chorus is on, its stereo mode is on, and it is in chorus mode
+  // (vibrato has no dry component to split).
+  get stereoActive() {
+    return this.chorusOn && this.chorus.stereo && this.chorus.mode === 'chorus';
+  }
+  // Stereo form of tick(). The comp and the phaser are mono
+  // stages -- the signal is still one channel there (and the
+  // Phase 90 is a mono unit; it is not split). The split happens
+  // at the chorus, the last stage, in the CE-1's own two-jack
+  // arrangement (see Ce1Chorus.tickStereo). With the chorus off,
+  // or its stereo mode off, out = [tick(x), tick(x)].
+  tickStereo(x, out) {
+    if (this.compOn) x = this.comp.tick(x);
+    if (this.phaserOn) x = this.phaser.tick(x);
+    if (this.chorusOn) { this.chorus.tickStereo(x, out); return; }
+    out[0] = x;
+    out[1] = x;
   }
 }
 

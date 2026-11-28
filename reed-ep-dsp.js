@@ -16,7 +16,7 @@ export const REED_EP_PARAMS = Object.freeze({
   elecHum: ['Elec Hum', 0.1, 0, 1, 0.01, 'knob'],
   speaker: ['Speaker', false],
   reverbOn: ['Reverb', false],
-  reverbAmount: ['Rev Amount', 0.5, 0, 1, 0.01, 'knob'],
+  reverbAmount: ['Rev Amount', 0.5, 0, 2, 0.01, 'knob'],
   reverbDecay: ['Rev Decay', 0.5, 0, 1, 0.01, 'knob'],
   tremoloOn: ['Trem On/Off', false],
   tremoloMode: ['Trem Mode', 'optical', ['off', 'simple', 'optical']],
@@ -30,10 +30,13 @@ export const REED_EP_PARAMS = Object.freeze({
   phaserRate: ['Phaser Rate', 0.5, 0.05, 10, 0.01, 'Hz'],
   phaserStages: ['Phaser Stages', '4', ['2', '4', '6']],
   phaserR28: ['Phaser R28', true],
+  phaserMix: ['Phaser Mix', 0.5, 0, 1, 0.01, 'knob'],
   chorusOn: ['Chorus CE-1', false],
   chorusMode: ['Chorus Mode', 'chorus', ['chorus', 'vibrato']],
-  chorusInt: ['Chorus Int', 0.4, 0, 1, 0.01, 'knob'],
+  chorusInt: ['Chorus Intensity', 0.4, 0, 1, 0.01, 'knob'],
   chorusDepth: ['Chorus Depth', 1, 0, 1, 0.01, 'knob'],
+  chorusMix: ['Chorus Mix', 0.5, 0, 1, 0.01, 'knob'],
+  chorusStereo: ['Chorus Stereo', false],
   vibRate: ['Vibrato Rate', 5.5, 3.1, 11.1, 0.1, 'Hz'],
   vibDepth: ['Vibrato Depth', 0.5, 0, 1, 0.01, 'knob'],
   eqLow: ['EQ Low', 0.5, 0, 1, 0.01, 'knob'],
@@ -265,15 +268,22 @@ export class ReedEpElectrics {
 // The MK1 V3 drive stage is not in this chain: it is a drive stage,
 // not the spring body (spring-alt report §6).
 //
-// Decay: the LUT holds exact physics at three anchors
-// (0.30 / 0.50 / 0.85). Between anchors the kernels are linearly
+// Decay: the LUT holds exact physics at four anchors
+// (0.30 / 0.50 / 0.85 / 1.00). Between anchors the kernels are linearly
 // interpolated — for an LTI system that is exactly the crossfade of
 // the two anchor responses — with the interpolation weight ramped
 // over 20 ms so knob turns never click. Outside the anchor range the
 // nearest anchor is used as-is. (This replaces the MK1 setDecay
 // mapping; the initial 0.50 state is now the 0.50 anchor itself,
 // whose high-frequency T60 target is 0.55 s, not the MK1
-// constructor's 0.5 s.)
+// constructor's 0.5 s.) The first three anchors are the calibrated
+// 4AB3C1B-class spring; the 1.00 anchor is a prototype-only extension
+// (2026-11-29): the 0.85 spring with every damping coefficient
+// halved, doubling every T60 (low band 4.05 -> 8.10 s), on a 10 s
+// kernel so the tail is not truncated. Rev Amount likewise runs to
+// 2.0 instead of 1.0: above 1.0 the wet return exceeds the previous
+// maximum (tick() returns Amount x 0.5 x wet), also as an extension.
+// Defaults are unchanged (Amount 0.5, Decay 0.50 anchor).
 //
 // Latency: tick() is sample-based but the convolution runs in
 // 128-sample blocks, and the kernel is split at 4096 samples. The
@@ -318,19 +328,26 @@ function reedEpFft(re, im, invert) {
   if (invert) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
 }
 
-const SPRING_LUT_ANCHORS = [0.30, 0.50, 0.85];
+const SPRING_LUT_ANCHORS = [0.30, 0.50, 0.85, 1.00];
 const SPRING_HEAD_SAMPLES = 4096;
 const SPRING_TAIL_DELAY = 2048; // 2 * tail partition (1024)
 const SPRING_BLOCK = 128;
 const springKernelCache = new WeakMap();
 
 function springDecayWeights(d) {
-  const [a, b, c] = SPRING_LUT_ANCHORS;
-  if (d <= a) return [1, 0, 0];
-  if (d >= c) return [0, 0, 1];
-  if (d <= b) { const t = (d - a) / (b - a); return [1 - t, t, 0]; }
-  const t = (d - b) / (c - b);
-  return [0, 1 - t, t];
+  const A = SPRING_LUT_ANCHORS;
+  const w = new Array(A.length).fill(0);
+  if (d <= A[0]) { w[0] = 1; return w; }
+  if (d >= A[A.length - 1]) { w[A.length - 1] = 1; return w; }
+  for (let i = 0; i < A.length - 1; i++) {
+    if (d <= A[i + 1]) {
+      const t = (d - A[i]) / (A[i + 1] - A[i]);
+      w[i] = 1 - t;
+      w[i + 1] = t;
+      return w;
+    }
+  }
+  return w;
 }
 
 // FFT spectra of one kernel, split into head partitions (128 samples,
@@ -374,15 +391,16 @@ function prepareSpringKernel(kernel) {
   return prepared;
 }
 
-// Block engine for the three LUT kernels over one shared input.
+// Block engine for the LUT kernels over one shared input.
 // Head: zero-latency partitioned convolution (partition = block).
 // Tail: uniform partitioned convolution (partition 1024, FFT 2048,
 // multiply-accumulate spread over the 8 callbacks of each partition
 // period), the structure validated in tools/spring-alt/convolver.mjs,
-// with one frequency-domain delay line shared by the three kernels.
+// with one frequency-domain delay line shared by all the kernels.
 class LutSpringEngine {
   constructor(prepared) {
     this.prepared = prepared;
+    this.nK = prepared.length;
     // Head state.
     this.headMax = Math.max(...prepared.map(p => p.head.length));
     this.headRing = new Array(this.headMax).fill(null);
@@ -432,12 +450,12 @@ class LutSpringEngine {
     }
   }
 
-  // input: Float32Array(128) of send samples. outputs: three
-  // Float32Array(128) overwritten with each kernel's wet block.
+  // input: Float32Array(128) of send samples. outputs: one
+  // Float32Array(128) per kernel, overwritten with its wet block.
   processBlock(input, outputs) {
     this.processHead(input);
     this.processTail(input);
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < this.nK; k++) {
       const out = outputs[k], h = this._headTmp[k], t = this._tailTmp[k];
       for (let i = 0; i < SPRING_BLOCK; i++) out[i] = h[i] + t[i];
     }
@@ -455,7 +473,7 @@ class LutSpringEngine {
     this.headRing[this.headCount % this.headMax] = { re: re.slice(), im: im.slice() };
     this.headCount++;
     const F = 2 * SPRING_BLOCK;
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < this.nK; k++) {
       const Yre = this._hre[k], Yim = this._him[k];
       Yre.fill(0); Yim.fill(0);
       const H = this.prepared[k].head;
@@ -480,7 +498,7 @@ class LutSpringEngine {
     const S = this.S, F = this.F;
     // 1) Emit one block from each kernel's output queue.
     let advance = false;
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < this.nK; k++) {
       const head = this.kernels[k].outQueue[0];
       const out = this._tailTmp[k];
       for (let i = 0; i < SPRING_BLOCK; i++) out[i] = head ? head[this.outPos + i] : 0;
@@ -561,12 +579,11 @@ class ReedEpSpring {
     this.inBuf = new Float32Array(SPRING_BLOCK);
     this.inPos = 0;
     this.outPos = 0;
-    this.outBlocks = [new Float32Array(SPRING_BLOCK),
-      new Float32Array(SPRING_BLOCK), new Float32Array(SPRING_BLOCK)];
+    this.outBlocks = SPRING_LUT_ANCHORS.map(() => new Float32Array(SPRING_BLOCK));
     this.pristine = true;
   }
 
-  // kernels: [decay030, decay050, decay085] (48 kHz), as Float32Arrays
+  // kernels: [decay030, decay050, decay085, decay100] (48 kHz), as Float32Arrays
   // or raw ArrayBuffers (the worklet's processorOptions path delivers
   // buffers). Without kernels (or at other rates) the reverb stays
   // silent.
@@ -574,7 +591,7 @@ class ReedEpSpring {
     const list = Array.isArray(kernels) ? kernels.map(k =>
       k instanceof Float32Array ? k
       : k instanceof ArrayBuffer ? new Float32Array(k) : null) : null;
-    if (this.rate !== REED_EP_RATE || !list || list.length !== 3
+    if (this.rate !== REED_EP_RATE || !list || list.length !== SPRING_LUT_ANCHORS.length
         || list.some(k => !k || k.length === 0)) {
       this.engine = null;
       return;
@@ -618,12 +635,13 @@ class ReedEpSpring {
     if (this.rampPos < 1) {
       this.rampPos = Math.min(1, this.rampPos + this.rampStep);
       const t = this.rampPos;
-      for (let k = 0; k < 3; k++)
+      for (let k = 0; k < this.weights.length; k++)
         this.weights[k] = this.rampFrom[k] + (this.targets[k] - this.rampFrom[k]) * t;
     }
     const w = this.weights, pos = this.outPos;
-    const wet = 0.5 * (w[0] * this.outBlocks[0][pos]
-      + w[1] * this.outBlocks[1][pos] + w[2] * this.outBlocks[2][pos]);
+    let acc = 0;
+    for (let k = 0; k < w.length; k++) acc += w[k] * this.outBlocks[k][pos];
+    const wet = 0.5 * acc;
     this.inPos++;
     this.outPos++;
     if (this.inPos === SPRING_BLOCK) {
@@ -873,10 +891,16 @@ export class ReedEpDSP {
     this.electric = new OnePole(rate, 880, true);
     this.electricsNode = new ReedEpElectrics(rate);
     this.cabinet = new ReedEpCabinet(rate);
-    if (cabinetKernel) this.cabinet.setKernel(cabinetKernel);
+    this.cabinetR = new ReedEpCabinet(rate);
+    if (cabinetKernel) {
+      this.cabinet.setKernel(cabinetKernel);
+      this.cabinetR.setKernel(cabinetKernel);
+    }
     this.tremolo = new ReedEpTremolo(rate);
     this.effects = new ReedEpEffects(rate);
+    this.fxPair = new Float64Array(2); // scratch for effects.tickStereo
     this.outputEq = new ReedEpOutputEq(rate);
+    this.outputEqR = new ReedEpOutputEq(rate);
     this.spring = new ReedEpSpring(rate);
     if (springKernels) this.spring.setKernels(springKernels);
     this.reverbAmount = 0;
@@ -922,7 +946,7 @@ export class ReedEpDSP {
     }
     if (next.elecHP !== prev.elecHP) this.electric.configure(this.rate, next.elecHP, true);
     if (next.electrics !== prev.electrics) this.electricsNode.reset();
-    if (next.speaker !== prev.speaker) this.cabinet.reset();
+    if (next.speaker !== prev.speaker) { this.cabinet.reset(); this.cabinetR.reset(); }
     if (next.reverbDecay !== (prev.reverbDecay ?? REED_EP_DEFAULTS.reverbDecay))
       this.spring.setDecay(next.reverbDecay);
     this.spring.sendScale = next.level > 0 ? 1 / next.level : 1;
@@ -934,8 +958,9 @@ export class ReedEpDSP {
     this.tremolo.configure(next);
     this.effects.configure(next);
     this.outputEq.configure(next);
+    this.outputEqR.configure(next);
   }
-  // Host-supplied spring LUT kernels ([decay030, decay050, decay085],
+  // Host-supplied spring LUT kernels ([decay030, decay050, decay085, decay100],
   // 48 kHz Float32Arrays). May arrive after construction (worklet
   // engine fetches them); the reverb is silent until they are set.
   setSpringKernels(kernels) {
@@ -946,6 +971,12 @@ export class ReedEpDSP {
   // then the speaker stage is a bypass.
   setCabinetKernel(kernel) {
     this.cabinet.setKernel(kernel);
+    this.cabinetR.setKernel(kernel);
+  }
+  // Read-only gain-reduction meter of the dbx 160 stage:
+  // { current, peak } in dB (see ReedEpEffects.readGrMeter).
+  readGrMeter() {
+    return this.effects.readGrMeter();
   }
   retire(voice) {
     let slot = this.tails[0];
@@ -990,9 +1021,11 @@ export class ReedEpDSP {
       this.electric.reset();
       this.electricsNode.reset();
       this.cabinet.reset();
+      this.cabinetR.reset();
       this.tremolo.reset();
       this.effects.reset();
       this.outputEq.reset();
+      this.outputEqR.reset();
       this.spring.reset();
       this.reverbAmount = 0;
     }
@@ -1046,6 +1079,71 @@ export class ReedEpDSP {
         y = dry;
       }
       out[i] = this.outputEq.active ? this.outputEq.tick(y) : y;
+    }
+  }
+  // Stereo form of render(): identical up to the effects chain,
+  // where the CE-1 chorus can split the line into the unit's two
+  // jacks (dry to the left, wet to the right; see
+  // Ce1Chorus.tickStereo in effects-chain.js). Downstream of the
+  // split the pair is the same instrument in two channels, not
+  // two instruments:
+  //   cabinet -- the same IR convolution per channel. The model
+  //     is one physical cabinet response; each half of the split
+  //     passes it identically, on its own engine instance.
+  //   spring -- the tank is a single mono device. It is fed the
+  //     pair's mean: for the CE-1 split that is (dry + wet) / 2,
+  //     and for an unsplit pair it is exactly the mono send, so
+  //     with the chorus stereo off this method is bit-identical
+  //     to render() on both channels. Its tail returns equally
+  //     to both channels -- a mono tank's tail has no left/right.
+  //   output EQ -- one control set (the panel's), two instances
+  //     with identical coefficients, one per channel.
+  // render() above stays the mono reference: it is the pair's
+  // left signal whenever the line is unsplit, and the mono mix
+  // (the unit's mono jack with the stereo jack empty) otherwise.
+  renderStereo(outL, outR, start = 0, end = outL.length, pickupOut = null) {
+    const { speaker, reverbOn, reverbAmount } = this.params;
+    const spring = reverbOn && reverbAmount ? this.spring : null;
+    const node = this.params.electrics === 'node' ? this.electricsNode : null;
+    const pair = this.fxPair;
+    for (let i = start; i < end; i++) {
+      let sum = 0, rawSum = 0;
+      for (const v of this.voices) if (v.active) {
+        sum += this.tickVoice(v);
+        if (node) rawSum += v.lastRaw * v.lastWeight;
+      }
+      for (const v of this.tails) if (v.active) {
+        const fade = v.fade / this.fadeSamples;
+        sum += this.tickVoice(v) * fade;
+        if (node) rawSum += v.lastRaw * v.lastWeight * fade;
+        if (--v.fade === 0) v.active = false;
+      }
+      if (pickupOut) pickupOut[i] = sum;
+      const electric = node
+        ? node.tick(rawSum, this.params.elecNoise, this.params.elecHum,
+            this.params.level) * this.tremolo.tick()
+        : this.electric.tick(sum) * this.tremolo.tick();
+      let lineL = electric, lineR = electric;
+      if (this.effects.active) {
+        this.effects.tickStereo(electric, pair);
+        lineL = pair[0];
+        lineR = pair[1];
+      }
+      const dryL = speaker ? this.cabinet.tick(lineL) : lineL;
+      const dryR = speaker ? this.cabinetR.tick(lineR) : lineR;
+      let yL, yR;
+      if (spring) {
+        const step = this.reverbStep;
+        this.reverbAmount += Math.max(-step, Math.min(step, reverbAmount - this.reverbAmount));
+        const wet = spring.tick((lineL + lineR) * 0.5);
+        yL = dryL + this.reverbAmount * wet;
+        yR = dryR + this.reverbAmount * wet;
+      } else {
+        yL = dryL;
+        yR = dryR;
+      }
+      outL[i] = this.outputEq.active ? this.outputEq.tick(yL) : yL;
+      outR[i] = this.outputEq.active ? this.outputEqR.tick(yR) : yR;
     }
   }
 }

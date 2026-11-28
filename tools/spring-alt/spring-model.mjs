@@ -80,19 +80,32 @@ export function computeModes(geo, { fMax = 14000 } = {}) {
 }
 
 // Same T60 targets as the existing spring's setDecay map.
-export function decayParams(decay) {
-  const T60low = 1.5 + 3 * decay;
-  const T60high = 0.3 + 0.5 * decay; // T60 at 5 kHz
-  const s0 = Math.log(1000) / T60low;
-  const s2 = (Math.log(1000) / T60high - s0) / (2 * Math.PI * 5000) ** 2;
+// sigmaScale is for extension anchors only (default 1 = the mapped
+// spring itself): every damping coefficient is multiplied by
+// sigmaScale, so every T60 is divided by sigmaScale (sigmaScale 0.5
+// halves the loss and doubles every T60). The damping law's shape,
+// sigma(omega) = s0 + s2 * omega^2 (McQuillan & van Walstijn), is
+// unchanged; only the overall loss factor moves -- the same spring
+// with proportionally lower material/air loss at every frequency.
+export function decayParams(decay, sigmaScale = 1) {
+  let T60low = 1.5 + 3 * decay;
+  let T60high = 0.3 + 0.5 * decay; // T60 at 5 kHz
+  let s0 = Math.log(1000) / T60low;
+  let s2 = (Math.log(1000) / T60high - s0) / (2 * Math.PI * 5000) ** 2;
+  if (sigmaScale !== 1) {
+    s0 *= sigmaScale;
+    s2 *= sigmaScale;
+    T60low /= sigmaScale;
+    T60high /= sigmaScale;
+  }
   return { T60low, T60high, s0, s2 };
 }
 
 const TRANSDUCER_F = 6000; // bead mass + coil rolloff, order of the tank band (~5 kHz)
 
-export function synthesizeIR(geo, decay, { seconds = 5, rate = 48000 } = {}) {
+export function synthesizeIR(geo, decay, { seconds = 5, rate = 48000, sigmaScale = 1 } = {}) {
   const modes = computeModes(geo);
-  const { s0, s2 } = decayParams(decay);
+  const { s0, s2 } = decayParams(decay, sigmaScale);
   const M = STEEL.rho * geo.L / 2; // modal mass for U^2 + V^2 = 1
   const ir = new Float64Array(Math.round(seconds * rate));
   let used = 0;

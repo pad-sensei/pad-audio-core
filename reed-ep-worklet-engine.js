@@ -12,6 +12,12 @@ function reedEpWorkletInit(ctx, masterDest) {
       numberOfInputs: 0, outputChannelCount: [1],
     });
     node.onprocessorerror = () => { state.node = null; state.ready = Promise.resolve(false); };
+    // GR meter feed from the processor, forwarded to the page as a
+    // 'reedep-gr' window event ({ current, peak } in dB).
+    node.port.onmessage = ({ data }) => {
+      if (data?.type === 'grMeter')
+        window.dispatchEvent(new CustomEvent('reedep-gr', { detail: data }));
+    };
     node.connect(masterDest);
     state.node = node;
     if (Object.keys(state.params).length) reedEpPost(ctx, { type: 'params', params: state.params });
@@ -20,7 +26,7 @@ function reedEpWorkletInit(ctx, masterDest) {
     // be loaded — the reverb stays silent; the dry path is unaffected.
     (async () => {
       try {
-        const names = ['kernel_decay030.f32', 'kernel_decay050.f32', 'kernel_decay085.f32'];
+        const names = ['kernel_decay030.f32', 'kernel_decay050.f32', 'kernel_decay085.f32', 'kernel_decay100.f32'];
         const kernels = await Promise.all(names.map(async name => {
           const response = await fetch(base + 'assets/spring-lut/' + name);
           if (!response.ok) throw new Error(name + ': ' + response.status);

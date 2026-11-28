@@ -69,7 +69,7 @@ const { chromium } = require(process.env.REED_PLAYWRIGHT || 'playwright');
       const springPanic = rms();
       const unsupported = await reedEpWorkletInit(new OfflineAudioContext(1,128,44100), null);
       const { ReedEpDSP } = await import('../../reed-ep-dsp.js');
-      const kernelNames = ['kernel_decay030.f32', 'kernel_decay050.f32', 'kernel_decay085.f32'];
+      const kernelNames = ['kernel_decay030.f32', 'kernel_decay050.f32', 'kernel_decay085.f32', 'kernel_decay100.f32'];
       const kernelBuffers = await Promise.all(kernelNames.map(async name =>
         (await (await fetch('../../assets/spring-lut/' + name)).arrayBuffer())));
       const springKernels = kernelBuffers.map(b => new Float32Array(b));
@@ -102,7 +102,33 @@ const { chromium } = require(process.env.REED_PLAYWRIGHT || 'playwright');
       dsp.render(out,offset);
       const maxErr = Math.max(...out.map((x,i)=>Math.abs(x-rendered.getChannelData(0)[i])));
       const stereoErr = Math.max(...out.map((_,i)=>Math.abs(rendered.getChannelData(0)[i]-rendered.getChannelData(1)[i])));
-      return {rate:audioCtx.sampleRate, held,pedaled,released,repeated,panic,tremolo,mutedLevel,restoredLevel,tremoloPanic,springTail,springPanic,unsupported,maxErr,stereoErr};
+      // Stereo scenario: chorus on + Chorus Stereo on (plus the
+      // speaker and the spring, the full downstream). The worklet
+      // must produce genuinely different channels, and each must
+      // match the node-side renderStereo exactly.
+      const frames2 = 24576;
+      const context2 = new OfflineAudioContext(2, frames2, 48000);
+      await context2.audioWorklet.addModule('../../reed-ep-worklet-processor.js');
+      const params2 = { chorusOn: true, chorusStereo: true, speaker: true, reverbOn: true };
+      const events2 = [{frame:29,type:'on',midi:60,velocity:95,id:1},
+        {frame:5800,type:'off',id:1},{frame:13025,type:'panic'}];
+      const node2 = new AudioWorkletNode(context2,'reed-ep-worklet-processor',{
+        numberOfInputs:0, outputChannelCount:[2], processorOptions:{events:events2,params:params2,springKernels:kernelBuffers,cabinetKernel:cabinetBuffer}});
+      node2.connect(context2.destination);
+      const rendered2 = await context2.startRendering();
+      const dsp2 = new ReedEpDSP({ params: params2, springKernels, cabinetKernel });
+      const outL = new Float32Array(frames2), outR = new Float32Array(frames2);
+      let offset2 = 0;
+      for (const event of events2) {
+        dsp2.renderStereo(outL,outR,offset2,event.frame);
+        dsp2.event(event);
+        offset2 = event.frame;
+      }
+      dsp2.renderStereo(outL,outR,offset2);
+      const maxErrL = Math.max(...outL.map((x,i)=>Math.abs(x-rendered2.getChannelData(0)[i])));
+      const maxErrR = Math.max(...outR.map((x,i)=>Math.abs(x-rendered2.getChannelData(1)[i])));
+      const lrDiff = Math.max(...outL.map((x,i)=>Math.abs(x-outR[i])));
+      return {rate:audioCtx.sampleRate, held,pedaled,released,repeated,panic,tremolo,mutedLevel,restoredLevel,tremoloPanic,springTail,springPanic,unsupported,maxErr,stereoErr,maxErrL,maxErrR,lrDiff};
     });
     assert.deepEqual(errors, []);
     assert.equal(result.rate,48000);
@@ -113,6 +139,9 @@ const { chromium } = require(process.env.REED_PLAYWRIGHT || 'playwright');
     assert.equal(result.unsupported,false);
     assert.equal(result.maxErr,0);
     assert.equal(result.stereoErr,0);
+    assert.equal(result.maxErrL,0);
+    assert.equal(result.maxErrR,0);
+    assert(result.lrDiff > 0.02, 'stereo chorus channels do not differ in the browser render');
     console.log(br.version(), JSON.stringify(result));
   } finally {await br.close();}
 })().catch(error=>{console.error(error);process.exitCode=1});

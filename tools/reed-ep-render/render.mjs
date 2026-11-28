@@ -9,7 +9,7 @@ import { fft, nextPow2 } from '../spring-alt/fft.mjs';
 // Spring LUT kernels (canonical WAV form), shared by every render.
 const lutDir = join(dirname(fileURLToPath(import.meta.url)),
   '..', '..', '..', '..', 'build', 'wurli-spring-alt', 'lut');
-const springKernels = ['030', '050', '085'].map(tag =>
+const springKernels = ['030', '050', '085', '100'].map(tag =>
   readWav(join(lutDir, `kernel_decay${tag}.wav`)).samples);
 
 // Cabinet IR kernel (canonical WAV form), shared by every render.

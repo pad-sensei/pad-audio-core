@@ -10,6 +10,10 @@ button { font: inherit; padding: .65rem; margin: .2rem; touch-action: none; }
 #params label { display: grid; grid-template-columns: 8rem minmax(5rem, 1fr) 6rem; align-items: center; gap: .5rem; }
 #params input[type="checkbox"], #params select { justify-self: start; }
 kbd { font: inherit; font-weight: 700; }
+#gr { display: flex; align-items: center; gap: .5rem; }
+#grTrack { position: relative; flex: 1; height: .8rem; background: #8884; border-radius: .2rem; }
+#grFill { position: absolute; inset: 0 auto 0 0; width: 0; background: #d97b29; border-radius: .2rem; }
+#grPeak { position: absolute; top: -.15rem; bottom: -.15rem; width: 2px; background: #c22; display: none; }
 </style>
 <script>window.audioCoreConfig = {schemaVersion: 1, sampleRate: 48000}; window.AUDIO_CORE_BASE = '../../';</script>
 <script src="../../audio-master.js"></script>
@@ -24,6 +28,7 @@ kbd { font: inherit; font-weight: 700; }
 <h1>リード EP</h1>
 <button id="start">試奏開始</button><button id="panic" disabled>全消音</button>
 <p id="status" role="status">48 kHz · 電気出力</p>
+<p id="gr"><span>GR (dbx 160)</span><span id="grTrack"><span id="grFill"></span><span id="grPeak"></span></span><output id="grValue">0.0 dB</output></p>
 <p>画面の鍵盤、PCキー <kbd>A W S E D F T G Y H U J K</kbd>、または MIDI 鍵盤。PC は Shift で強打、Space でペダル。</p>
 <div id="keys"></div>
 <fieldset id="params" disabled><legend>音色パラメータ</legend>
@@ -121,6 +126,20 @@ start.onclick = async () => {
   } catch (e) { statusText.textContent = '試奏不可 — ' + e.message; }
 };
 panic.onclick = () => { held.clear(); noteOffAll(); };
+// GR meter (read-only): bar = current gain reduction, tick = peak
+// since the previous feed, both against a 20 dB full scale.
+{
+  const fill = document.querySelector('#grFill');
+  const peakMark = document.querySelector('#grPeak');
+  const value = document.querySelector('#grValue');
+  window.addEventListener('reedep-gr', ({ detail }) => {
+    const scale = db => Math.min(Math.max(db, 0), 20) / 20 * 100;
+    fill.style.width = scale(detail.current) + '%';
+    peakMark.style.display = detail.peak > 0 ? 'block' : 'none';
+    peakMark.style.left = `calc(${scale(detail.peak)}% - 1px)`;
+    value.value = detail.current.toFixed(1) + ' dB';
+  });
+}
 window.addEventListener('keydown', e => {
   if (e.target.closest?.('input, select, button') && e.code === 'Space') return;
   if (!ready || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;

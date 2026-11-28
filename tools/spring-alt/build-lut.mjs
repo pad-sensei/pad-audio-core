@@ -7,8 +7,8 @@
 //    render (0.015098, build/wurli-prototype-v5/reverb/measurements.json).
 //    This scalar stands in for the unknown transducer coupling gain;
 //    nothing per-frequency is fitted.
-// Outputs: build/wurli-spring-alt/lut/{ir_spring{A,B}_decay{030,050,085}.wav,
-//          kernel_decay{030,050,085}.wav, manifest.json}
+// Outputs: build/wurli-spring-alt/lut/{ir_spring{A,B}_decay{030,050,085,100}.wav,
+//          kernel_decay{030,050,085,100}.wav, manifest.json}
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,10 +72,29 @@ manifest.calibration = { material: 'pedal_chords', rawWetPeak: rawPeak, targetWe
 console.log('CALIBRATION', JSON.stringify(manifest.calibration));
 
 // --- Full LUT ---
-for (const decay of [0.30, 0.50, 0.85]) {
+// The first three anchors are the calibrated spring itself. The fourth
+// (2026-11-29, prototype-only extension) sits at parameter 1.00: the
+// 0.85 spring with every damping coefficient halved (sigmaScale 0.5),
+// which doubles every T60 (low band 4.05 -> 8.10 s, 5 kHz 0.725 ->
+// 1.45 s). It is beyond the 4AB3C1B-class calibration -- a lower-loss
+// spring than the modelled tank -- and exists so the Decay knob's top
+// end reaches roughly twice the previous tail. Its kernel is 10 s
+// long so the longer tail is not truncated (at 5 s the lowest modes
+// would still be only about -37 dB down).
+const ANCHORS = [
+  { decay: 0.30 },
+  { decay: 0.50 },
+  { decay: 0.85 },
+  { decay: 1.00, baseDecay: 0.85, sigmaScale: 0.5, seconds: 10 },
+];
+for (const anchor of ANCHORS) {
+  const { decay } = anchor;
+  const base = anchor.baseDecay ?? decay;
+  const sigmaScale = anchor.sigmaScale ?? 1;
+  const seconds = anchor.seconds ?? 5;
   const tag = 'decay' + String(Math.round(decay * 100)).padStart(3, '0');
-  const irA = decay === 0.5 ? rawA : synthesizeIR(SPRING_A, decay);
-  const irB = decay === 0.5 ? rawB : synthesizeIR(SPRING_B, decay);
+  const irA = decay === 0.5 ? rawA : synthesizeIR(SPRING_A, base, { seconds, sigmaScale });
+  const irB = decay === 0.5 ? rawB : synthesizeIR(SPRING_B, base, { seconds, sigmaScale });
   const a = Float32Array.from(irA.ir, s => s * gain);
   const b = Float32Array.from(irB.ir, s => s * gain);
   writeWav(join(lutDir, `ir_springA_${tag}.wav`), a);
@@ -83,7 +102,8 @@ for (const decay of [0.30, 0.50, 0.85]) {
   const kernel = new Float32Array(a.length);
   for (let i = 0; i < a.length; i++) kernel[i] = a[i] + b[i];
   writeWav(join(lutDir, `kernel_${tag}.wav`), kernel);
-  manifest.decays[tag] = { decay, ...decayParams(decay) };
+  manifest.decays[tag] = { decay, seconds, ...decayParams(base, sigmaScale),
+    ...(anchor.baseDecay ? { extension: { baseDecay: anchor.baseDecay, sigmaScale } } : {}) };
   console.log('WROTE', tag);
 }
 writeFileSync(join(lutDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
