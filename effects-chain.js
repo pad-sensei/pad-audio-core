@@ -14,11 +14,11 @@
 //   eq.configure({ eqLow: 0.5, eqHigh: 0.5 });  // REED_EP_PARAMS keys
 //   y = eq.tick(effects.tick(x));               // per sample
 //
-// Stereo hosts call effects.tickStereo(x, pair) instead: the CE-1
-// stage can split the line into the unit's two jacks (dry / wet,
-// see Ce1Chorus.tickStereo); every other configuration returns
-// the mono tick on both sides.
-//
+// Stereo hosts call effects.tickStereo(x, pair). The mono Phase 90
+// can split via an optional phase-offset mod, and the CE-1 can split
+// into its two jacks. Hosts with a pre-split line call tickPair for
+// independent channel processing. CE-1 stereo takes the pair mean.
+
 // Fixed order comp -> phaser -> chorus. In the reed EP the chain is
 // inserted post-tremolo and its output feeds both the cabinet and
 // the spring send (pedals in front of the amp); the module itself is
@@ -809,35 +809,313 @@ export class Dbx160Compressor {
   }
 }
 
+// v20 circuit reductions. Component provenance and unmeasured fits are in
+// the Vault note ウーリー試作_オートフィルターとテープエコー.
+const rcHz = (r, c) => 1 / (2 * Math.PI * r * c);
+export class Mf101Detector {
+  constructor(rate) { this.rate = rate; this.reset(); }
+  configure(smooth) {
+    const c = 47e-9 + (smooth ? 220e-9 : 0); // C36 + switched C39
+    // U9B/D7 charges the cap; R42/R41/D3 are the discharge path,
+    // not the attack resistor. 10k is an effective source/charge fit.
+    this.attack = -Math.expm1(-1 / (this.rate * 10e3 * c));
+    this.tail = -Math.expm1(-1 / (this.rate * 2670e3 * c));
+    this.bleed = -Math.expm1(-1 / (this.rate * 470e3 * c));
+  }
+  reset() { this.value = 0; }
+  tick(x) {
+    const target = Math.abs(x);
+    if (target > this.value) this.value += this.attack * (target - this.value);
+    else {
+      // Piecewise-linear D3, 0.62 V/(4 V per normalized envelope).
+      const threshold = .62 / 4 * 2670 / 2200;
+      const tail = Math.min(this.value, threshold);
+      const drop = tail * this.tail + (this.value - tail) * this.bleed;
+      this.value = Math.max(target, this.value - drop);
+    }
+    return this.value;
+  }
+}
+class Mf101Ladder {
+  constructor(rate) { this.rate = rate; this.z = new Float64Array(4); }
+  reset() { this.z.fill(0); }
+  tick(x, poleHz, feedback) {
+    // C41-44 differential capacitor current balance, gm/C = It/(4 Vt C).
+    // Bias current is set by the panel/CV; z and x are in units of 2 Vt.
+    const a = 2 * Math.PI * poleHz / (4 * this.rate), z = this.z;
+    for (let sub = 0; sub < 4; sub++) {
+      const t0 = Math.tanh(z[0]), t1 = Math.tanh(z[1]), t2 = Math.tanh(z[2]), t3 = Math.tanh(z[3]);
+      const m0 = Math.tanh(z[0] + .5 * a * (Math.tanh(x - feedback * z[3]) - t0));
+      const m1 = Math.tanh(z[1] + .5 * a * (t0 - t1));
+      const m2 = Math.tanh(z[2] + .5 * a * (t1 - t2));
+      const p3 = z[3] + .5 * a * (t2 - t3), m3 = Math.tanh(p3);
+      z[0] += a * (Math.tanh(x - feedback * p3) - m0);
+      z[1] += a * (m0 - m1); z[2] += a * (m1 - m2); z[3] += a * (m2 - m3);
+    }
+    return z[3];
+  }
+}
+// GCB95 R4/R9/L1/C5/R5 and V847 R6/R5/T1/C4/R11. AC-reduced Q1
+// common-emitter/Q2 follower loop: the follower drives the far end of C
+// opposite the tank voltage (Miller multiplication). Wiper window, r_e
+// and reflected damping include the unspecified mechanical/operating point.
+// The V847 emitter resistor is 510 ohm in the ElectroSmash teardown of
+// the reissue (470 ohm is the Clyde-era value the clones keep); the
+// GCB-95 stays at 390 ohm. The inductor is not ideal: its DC resistance
+// (ElectroSmash: 10-100 ohm, typ 15 ohm on these modern units; Keen gives
+// 40-75 ohm describes vintage inductors) enters as the parallel loss
+// L/(C*Rdc) at resonance.
+const WAH_DCR = 15;
+export function wahTank(model, travel, resonance) {
+  const re = model === 'vox' ? 510 : 390;
+  const gain = 22000 / (re + 52);
+  const wiper = 0.018 + 0.80 * travel ** 1.65;
+  const c = 10e-9 * (1 + gain * wiper);
+  const f = 1 / (2 * Math.PI * Math.sqrt(.5 * c));
+  const r = 1 / (1 / 33000 + (1.5 - resonance) / (re * 23) + c * WAH_DCR / .5);
+  return { f, q: r * Math.sqrt(c / .5) };
+}
+class WahTank {
+  reset() { this.ic1 = this.ic2 = 0; }
+  constructor() { this.reset(); }
+  tick(x, g, q) {
+    const k = 1 / q, a = 1 / (1 + g * (g + k));
+    const v1 = a * (this.ic1 + g * (x - this.ic2)), v2 = this.ic2 + g * v1;
+    this.ic1 = 2 * v1 - this.ic1;
+    this.ic2 = 2 * v2 - this.ic2;
+    return -v1;
+  }
+}
+export class ReedAutoFilter {
+  constructor(rate) {
+    this.rate = rate;
+    this.detector = new Mf101Detector(rate);
+    this.l = new Mf101Ladder(rate); this.r = new Mf101Ladder(rate);
+    this.wl = new WahTank(); this.wr = new WahTank();
+  }
+  reset() { this.detector.reset(); this.l.reset(); this.r.reset(); this.wl.reset(); this.wr.reset(); }
+  configure(p) {
+    if (this.model !== p.autoModel) this.reset();
+    this.model = p.autoModel;
+    this.detector.configure(p.autoSmooth);
+    this.base = p.autoCutoff; this.amount = p.autoAmount;
+    this.res = p.autoResonance; this.sensitivity = 10 ** (2 * p.autoSensitivity - 0.1);
+    // P2 is audio taper; 10% nominal resistance at mid travel.
+    const driveGain = 1 + 50000 * p.autoDrive ** (Math.log(.1) / Math.log(.5)) / 1500;
+    this.drive = driveGain * .18;
+    this.detDrive = this.model === 'moog' ? driveGain / 2 : 1;
+    this.feedback = 4.6 * this.res ** .63;
+    this.mix = p.autoMix;
+  }
+  update(detectorInput) {
+    const env = Math.min(1, this.detector.tick(detectorInput * this.sensitivity * this.detDrive));
+    if (this.model === 'moog') {
+      // MF-101's Cutoff is the resonant frequency; four open-loop poles
+      // give -3 dB at 0.435*fp when resonance is down.
+      this.f = Math.min(this.rate * .26, this.base * 2 ** (5 * this.amount * env));
+    } else {
+      const travel = Math.min(1, Math.max(0, 1 - Math.log(this.base / 180) / Math.log(2200 / 180) - this.amount * env));
+      const { f, q } = wahTank(this.model, travel, this.res);
+      this.g = Math.tan(Math.PI * f / this.rate); this.q = q;
+    }
+  }
+  channel(x, right) {
+    if (!this.mix) return x;
+    if (this.model === 'moog') {
+      const y = (right ? this.r : this.l).tick(x * this.drive, this.f, this.feedback);
+      return x + this.mix * (y / this.drive - x);
+    }
+    const y = (right ? this.wr : this.wl).tick(x, this.g, this.q);
+    return x + this.mix * (y - x);
+  }
+}
+
+// Roland OP-14B mode selector. Position 12 is dry, since the spring
+// branch isn't in this module. Positions 5–11 keep their echo contacts.
+export const RE201_TAPS = Object.freeze([1, 2, 4, 6, 1, 2, 4, 3, 6, 5, 7, 0]);
+export const RE201_HEAD_M = .026; // inferred pitch, not dimensioned in Fig. 6
+export const re201Speed = knob => .12 + .28 * knob; // service notes p.18
+const TAPE_WOW = [0.65, .00135], TAPE_FLUTTER = [12.7, .00042]; // unweighted construction fit
+export function re201SpeedError(t) {
+  return TAPE_WOW[1] * Math.sin(2 * Math.PI * TAPE_WOW[0] * t) +
+    TAPE_FLUTTER[1] * Math.sin(2 * Math.PI * TAPE_FLUTTER[0] * t);
+}
+// Symmetric biased magnetisation loop averaged over the ultrasonic bias.
+// H/Hs = input/knee; low-level gain is normalised independently.
+const re201MagGain = .25 / (2 * (1 - Math.tanh(.38) ** 2));
+export function re201Magnetise(x) {
+  const b = .38, k = .25, u = x / k;
+  return re201MagGain * (Math.tanh(u + b) + Math.tanh(u - b));
+}
+export class RolandTapeEcho {
+  constructor(rate) {
+    this.rate = rate;
+    this.recBias = new FxResamplerPair(rate * FX_OS);
+    this.recCoupling = new OnePole(rate, rcHz(27000 + 1000, 1e-6), true); // R35/R36/C31
+    const q3Loop = (27000 + 1000) * (1 + 15); // Q3 midband gain, reduced
+    this.recEQ = new OnePole(rate * FX_OS, rcHz(1e6 * q3Loop / (1e6 + q3Loop), 100e-12), false); // R38/C32
+    this.recEmphasis = new OnePole(rate * FX_OS, rcHz(1000 * 180 / 1180, 68e-9), false); // Q4 R47/C35
+    this.recEmphasisGain = 1180 / 180; // 180 Ω effective r_e plus reflected driver
+    this.pbCoupling = new OnePole(rate, rcHz(82000 * 56000 / 138000, 1e-6), true); // C51,R61||R62
+    // Motor ballistics measured on a real unit (Downing & Terjesen,
+    // Rochester 2016): tape speed approaches its target with tau
+    // 1.07 s when speeding up (delay time decreasing) and 1.89 s
+    // when slowing down (delay time increasing).
+    this.motorKUp = -Math.expm1(-1 / (1.07 * rate));
+    this.motorKDown = -Math.expm1(-1 / (1.89 * rate));
+    this.wStep = 2 * Math.PI * TAPE_WOW[0] / rate;
+    this.fStep = 2 * Math.PI * TAPE_FLUTTER[0] / rate;
+    this.pbLoss = this.pbLoss2 = this.sideLoss = this.sideLoss2 = 0;
+    this.lossScale = 2 * Math.PI * 3600 / (.26 * rate); // effective magnetic gap fit
+    this.lossK = 0;
+    this.toneL = new ReedEpOutputEq(rate); this.toneR = new ReedEpOutputEq(rate);
+    // Uniform spatial grid, as dense as the audio grid at minimum speed.
+    this.cellsPerM = rate / .118;
+    this.headCells = RE201_HEAD_M * this.cellsPerM;
+    this.tape = null;
+    this.enabled = false;
+    this.modulation = true;
+    this.reset();
+  }
+  reset() {
+    this.tape?.fill(0);
+    this.pos = this.last = this.sideIn = 0;
+    this.phaseW = this.phaseF = 0;
+    this.speed = this.targetSpeed ?? .26;
+    this.recCoupling.reset(); this.recEQ.reset(); this.recEmphasis.reset(); this.recBias.reset();
+    this.pbCoupling.reset();
+    this.pbLoss = this.pbLoss2 = this.sideLoss = this.sideLoss2 = 0;
+    this.toneL.reset(); this.toneR.reset();
+  }
+  configure(p) {
+    const nextMask = RE201_TAPS[Number(p.echoMode) - 1];
+    if (p.echoOn && !this.tape)
+      this.tape = new Float32Array(Math.ceil(3 * this.headCells) + 32);
+    this.targetSpeed = re201Speed(p.echoRate);
+    if (this.enabled !== p.echoOn || Boolean(this.mask) !== Boolean(nextMask)) this.reset();
+    this.enabled = p.echoOn; this.mask = nextMask;
+    // VR5/VR12 interaction is reduced to a calibrated curve. At the
+    // midpoint even the three-head gain sum is below unity; near the
+    // top it can sustain, as the service/operation notes describe.
+    this.fb = 1.22 * p.echoIntensity ** 2.6;
+    this.volume = p.echoVolume * 10 ** (3 / 20); // service p.16–17 relative levels
+    this.stereo = p.echoStereo;
+    const lowDb = (p.echoBass - .5) * 21, highDb = (p.echoTreble - .5) * 21;
+    for (const tone of [this.toneL, this.toneR]) {
+      if (tone.lowDb !== lowDb) {
+        tone.lowDb = lowDb;
+        tone.low = shelfCoeffs(false, rcHz(10000, 39e-9 + 39e-9), lowDb, this.rate);
+      }
+      if (tone.highDb !== highDb) {
+        tone.highDb = highDb;
+        tone.high = shelfCoeffs(true, rcHz(10000 + 4700, 3.9e-9), highDb, this.rate);
+      }
+    }
+  }
+  head(h) {
+    let p = this.pos - h * this.headCells;
+    if (p < 0) p += this.tape.length;
+    const i = Math.floor(p), f = p - i;
+    const a = this.tape[i], b = this.tape[(i + 1) % this.tape.length];
+    return a + f * (b - a);
+  }
+  process(x) {
+    // One common playback amplifier, and a feedback take-off before the
+    // Echo Volume or tone stack. Stereo panning only splits that wet output.
+    const a = this.mask & 1 ? this.head(1) : 0;
+    const b = this.mask & 2 ? this.head(2) : 0;
+    const c = this.mask & 4 ? this.head(3) : 0;
+    this.sideIn = a - c - .6 * b;
+    const sum = a + b + c;
+    const pole = this.lossScale * this.speed;
+    this.lossK = pole / (1 + pole); // backward Euler, loss follows wavelength v/f
+    this.pbLoss += this.lossK * (sum - this.pbLoss);
+    this.pbLoss2 += this.lossK * (this.pbLoss - this.pbLoss2);
+    const playback = this.pbCoupling.tick(this.pbLoss2);
+    // The common transistor playback amp runs out of swing if several
+    // loud heads sum at once. This normalized rail is a construction
+    // value, not a fit to OP-14B clipping measurements.
+    const wet = .50 * Math.tanh(playback / .50);
+    const inSignal = this.recCoupling.tick(x + this.fb * wet);
+    const input = this.recBias.pushIn(inSignal);
+    let magnet = 0;
+    for (let i = 0; i < FX_OS; i++) {
+      const q3 = this.recEQ.tick(input[i]), slow = this.recEmphasis.tick(q3);
+      magnet = this.recBias.pushOut(re201Magnetise(slow + this.recEmphasisGain * (q3 - slow))) ?? magnet;
+    }
+    this.speed += (this.targetSpeed - this.speed) *
+      (this.targetSpeed < this.speed ? this.motorKDown : this.motorKUp);
+    const err = this.modulation
+      ? TAPE_WOW[1] * Math.sin(this.phaseW) + TAPE_FLUTTER[1] * Math.sin(this.phaseF) : 0;
+    this.phaseW += this.wStep; this.phaseF += this.fStep;
+    if (this.phaseW >= 2 * Math.PI) this.phaseW -= 2 * Math.PI;
+    if (this.phaseF >= 2 * Math.PI) this.phaseF -= 2 * Math.PI;
+    const step = this.speed * (1 + err) * this.cellsPerM / this.rate;
+    const p0 = this.pos, end = p0 + step, n = this.tape.length;
+    for (let i = Math.floor(p0) + 1; i <= end; i++)
+      this.tape[i % n] = this.last + (magnet - this.last) * (i - p0) / step;
+    this.pos = end >= n ? end - n : end;
+    this.last = magnet;
+    return wet;
+  }
+  mono(x) { return this.mask ? x + this.volume * this.toneL.tick(this.process(x)) : x; }
+  pair(out) {
+    if (!this.mask) return;
+    const x = .5 * (out[0] + out[1]);
+    const wet = this.process(x);
+    // Stereo mod: same heads/timing, M/S wet with separate early-vs-late
+    // head signal. Mono fold-down is unchanged; dry image is untouched.
+    this.sideLoss += this.lossK * (this.sideIn - this.sideLoss);
+    this.sideLoss2 += this.lossK * (this.sideLoss - this.sideLoss2);
+    const side = this.stereo ? .55 * this.sideLoss2 : 0;
+    out[0] += this.volume * this.toneL.tick(wet + side);
+    out[1] += this.volume * this.toneR.tick(wet - side);
+  }
+}
+
 export class ReedEpEffects {
   constructor(rate) {
+    this.auto = new ReedAutoFilter(rate);
+    this.echo = new RolandTapeEcho(rate);
+    this.autoOn = this.echoOn = false;
     this.comp = new Dbx160Compressor(rate);
+    this.compR = new Dbx160Compressor(rate);
     this.phaser = new Phase90Phaser(rate);
+    this.phaserR = new Phase90Phaser(rate);
     this.chorus = new Ce1Chorus(rate);
+    this.chorusR = new Ce1Chorus(rate);
+    this.phaserOffset = 0;
     this.compOn = this.phaserOn = this.chorusOn = false;
   }
-  get active() { return this.compOn || this.phaserOn || this.chorusOn; }
+  get active() { return this.autoOn || this.compOn || this.phaserOn || this.chorusOn || this.echoOn; }
   configure(p) {
+    if ('autoOn' in p) {
+      if (this.autoOn !== p.autoOn) this.auto.reset();
+      this.autoOn = p.autoOn; this.auto.configure(p);
+    }
+    if ('echoOn' in p) { this.echoOn = p.echoOn; this.echo.configure(p); }
     if ('compOn' in p) this.compOn = !!p.compOn;
-    if ('compThr' in p) this.comp.thresholdDb = p.compThr;
-    if ('compRatio' in p) this.comp.ratio = p.compRatio;
-    if ('compGain' in p) this.comp.outputGainDb = p.compGain;
+    if ('compThr' in p) this.comp.thresholdDb = this.compR.thresholdDb = p.compThr;
+    if ('compRatio' in p) this.comp.ratio = this.compR.ratio = p.compRatio;
+    if ('compGain' in p) this.comp.outputGainDb = this.compR.outputGainDb = p.compGain;
     if ('phaserOn' in p) this.phaserOn = !!p.phaserOn;
-    if ('phaserRate' in p) this.phaser.rateHz = p.phaserRate;
+    if ('phaserRate' in p) this.phaser.rateHz = this.phaserR.rateHz = p.phaserRate;
     if ('phaserStages' in p) {
       const n = Number(p.phaserStages);
-      if (n === 2 || n === 4 || n === 6) this.phaser.stages = n;
+      if (n === 2 || n === 4 || n === 6) this.phaser.stages = this.phaserR.stages = n;
     }
-    if ('phaserR28' in p) this.phaser.feedback = !!p.phaserR28;
-    if ('phaserMix' in p) this.phaser.mix = p.phaserMix;
+    if ('phaserR28' in p) this.phaser.feedback = this.phaserR.feedback = !!p.phaserR28;
+    if ('phaserStereo' in p)
+      this.phaserOffset = p.phaserStereo === '90' ? 0.25 : p.phaserStereo === '180' ? 0.5 : 0;
+    if ('phaserMix' in p) this.phaser.mix = this.phaserR.mix = p.phaserMix;
     if ('chorusOn' in p) this.chorusOn = !!p.chorusOn;
-    if ('chorusMode' in p) this.chorus.mode = p.chorusMode;
-    if ('chorusInt' in p) this.chorus.intensity = p.chorusInt;
-    if ('chorusDepth' in p) this.chorus.depth = p.chorusDepth;
-    if ('chorusMix' in p) this.chorus.mix = p.chorusMix;
-    if ('chorusStereo' in p) this.chorus.stereo = !!p.chorusStereo;
-    if ('vibRate' in p) this.chorus.vibRateHz = p.vibRate;
-    if ('vibDepth' in p) this.chorus.vibDepth = p.vibDepth;
+    if ('chorusMode' in p) this.chorus.mode = this.chorusR.mode = p.chorusMode;
+    if ('chorusInt' in p) this.chorus.intensity = this.chorusR.intensity = p.chorusInt;
+    if ('chorusDepth' in p) this.chorus.depth = this.chorusR.depth = p.chorusDepth;
+    if ('chorusMix' in p) this.chorus.mix = this.chorusR.mix = p.chorusMix;
+    if ('chorusStereo' in p) this.chorus.stereo = this.chorusR.stereo = !!p.chorusStereo;
+    if ('vibRate' in p) this.chorus.vibRateHz = this.chorusR.vibRateHz = p.vibRate;
+    if ('vibDepth' in p) this.chorus.vibDepth = this.chorusR.vibDepth = p.vibDepth;
   }
   // Read-only GR meter readout for the dbx 160 stage, mirroring the
   // unit's gain-reduction meter: the current gain reduction and the
@@ -852,15 +1130,21 @@ export class ReedEpEffects {
     return meter;
   }
   reset() {
+    if (this.autoOn) this.auto.reset();
+    if (this.echoOn) this.echo.reset();
     this.comp.reset();
+    this.compR.reset();
     this.phaser.reset();
+    this.phaserR.reset();
     this.chorus.reset();
+    this.chorusR.reset();
   }
   tick(x) {
+    if (this.autoOn) { this.auto.update(x); x = this.auto.channel(x, false); }
     if (this.compOn) x = this.comp.tick(x);
     if (this.phaserOn) x = this.phaser.tick(x);
     if (this.chorusOn) x = this.chorus.tick(x);
-    return x;
+    return this.echoOn ? this.echo.mono(x) : x;
   }
   // True while the chain's output is a genuine stereo pair: the
   // chorus is on, its stereo mode is on, and it is in chorus mode
@@ -868,18 +1152,64 @@ export class ReedEpEffects {
   get stereoActive() {
     return this.chorusOn && this.chorus.stereo && this.chorus.mode === 'chorus';
   }
-  // Stereo form of tick(). The comp and the phaser are mono
-  // stages -- the signal is still one channel there (and the
-  // Phase 90 is a mono unit; it is not split). The split happens
-  // at the chorus, the last stage, in the CE-1's own two-jack
-  // arrangement (see Ce1Chorus.tickStereo). With the chorus off,
-  // or its stereo mode off, out = [tick(x), tick(x)].
+  // The compressor stays mono on this route. The phase-offset mod
+  // can split at the phaser, before the CE-1 stage.
   tickStereo(x, out) {
+    if (this.autoOn) { this.auto.update(x); x = this.auto.channel(x, false); }
+    this.tickStereoBeforeEcho(x, out);
+    if (this.echoOn) this.echo.pair(out);
+  }
+  tickStereoBeforeEcho(x, out) {
     if (this.compOn) x = this.comp.tick(x);
+    if (this.phaserOn && this.phaserOffset) {
+      this.alignPhaserRight();
+      const l = this.phaser.tick(x), r = this.phaserR.tick(x);
+      if (this.stereoActive) {
+        this.chorus.tickStereo((l + r) * 0.5, out);
+      } else {
+        out[0] = this.chorusOn ? this.chorus.tick(l) : l;
+        out[1] = this.chorusOn ? this.chorusR.tick(r) : r;
+      }
+      return;
+    }
     if (this.phaserOn) x = this.phaser.tick(x);
     if (this.chorusOn) { this.chorus.tickStereo(x, out); return; }
     out[0] = x;
     out[1] = x;
+  }
+  alignPhaserRight() {
+    const phase = this.phaser.phase + this.phaserOffset;
+    this.phaserR.phase = phase >= 1 ? phase - 1 : phase;
+  }
+  tickPair(inL, inR, out) {
+    if (this.autoOn) {
+      this.auto.update((inL + inR) * .5);
+      inL = this.auto.channel(inL, false); inR = this.auto.channel(inR, true);
+    }
+    this.tickPairBeforeEcho(inL, inR, out);
+    if (this.echoOn) this.echo.pair(out);
+  }
+  tickPairBeforeEcho(inL, inR, out) {
+    if (this.compOn) {
+      // This mod uses two independent detectors, not a stereo-linked comp.
+      inL = this.comp.tick(inL);
+      inR = this.compR.tick(inR);
+    }
+    if (this.phaserOn) {
+      if (this.phaserOffset) this.alignPhaserRight();
+      inL = this.phaser.tick(inL);
+      inR = this.phaserR.tick(inR);
+    }
+    if (this.chorusOn) {
+      if (this.stereoActive) {
+        this.chorus.tickStereo((inL + inR) * 0.5, out);
+        return;
+      }
+      inL = this.chorus.tick(inL);
+      inR = this.chorusR.tick(inR);
+    }
+    out[0] = inL;
+    out[1] = inR;
   }
 }
 

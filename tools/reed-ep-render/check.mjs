@@ -1,8 +1,9 @@
+import { checkNewUnits } from './check-fx-newunits.mjs';
 import assert from 'node:assert/strict';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
-import { ReedEpDSP, jfetChannelResistance, Phase90Phaser, Ce1Chorus, Dbx160Compressor, ReedEpOutputEq } from '../../reed-ep-dsp.js';
+import { ReedEpDSP, ReedEpTremolo, jfetChannelResistance, Phase90Phaser, Ce1Chorus, Dbx160Compressor, ReedEpOutputEq } from '../../reed-ep-dsp.js';
 import { readWav, hpf318 } from '../spring-alt/audioutil.mjs';
 import { convolveSame } from '../spring-alt/fft.mjs';
 
@@ -955,3 +956,222 @@ function stereoBench(run) {
 }
 for (let run = 0; run < 2; run++) stereoBench(run);
 console.log('Stereo timing assertions passed');
+
+// Stereo tremolo mod anchors. Collect independent failures so all measurements
+// are available in one run, then fail the check if any gate is unmet.
+{
+  const failures = [];
+  const anchor = (name, verify) => {
+    try { verify(); } catch (error) { failures.push(new Error(name, { cause: error })); }
+  };
+  const rate = 48000, start = rate / 2, end = start + 2 * rate;
+  for (const [mode, phaseOffset] of [['off', 0], ['90', Math.PI / 2], ['180', Math.PI]]) {
+    const params = { tremoloOn: true, tremoloMode: 'optical', tremoloDepth: 0.7, tremoloFreq: 6 };
+    const make = tremoloStereo => {
+      const t = new ReedEpTremolo(rate);
+      t.configure({ ...params, tremoloStereo });
+      return t;
+    };
+    const stereo = make(mode), left = make('off'), right = make('off');
+    const pair = new Float64Array(2);
+    let errL = 0, errR = 0, meanMono = 0, meanPair = 0;
+    for (let i = 0; i < end; i++) {
+      // The spec derives R from the current L phase on every sample. Independent
+      // accumulation changes floating-point addition and wrap order, not the intended phase.
+      if (mode !== 'off') right.phase = stereo.phase + phaseOffset;
+      stereo.tickStereo(pair);
+      const mono = left.tick();
+      errL = Math.max(errL, Math.abs(pair[0] - mono));
+      errR = Math.max(errR, Math.abs(pair[1] - right.tick()));
+      if (i >= start) { meanMono += mono; meanPair += (pair[0] + pair[1]) * 0.5; }
+    }
+    meanMono /= end - start;
+    meanPair /= end - start;
+    const deviationPct = 100 * (meanPair / meanMono - 1);
+    console.log(JSON.stringify({ tremoloStereo: mode, errL, errR, meanMono, meanPair, deviationPct }));
+    anchor(mode === 'off' ? 'a' : 'b ' + mode, () => {
+      assert.equal(errL, 0, 'Left differs from the mono tick');
+      assert.equal(errR, 0, 'Right differs from the mono tick at the specified phase');
+    });
+    anchor('c ' + mode, () => assert(Math.abs(deviationPct) <= 10, 'Pair mean differs by more than 10%'));
+  }
+
+  const full = { speaker: true, reverbOn: true, reverbAmount: 0.8,
+    compOn: true, phaserOn: true, chorusOn: true, eqLow: 0.7, eqHigh: 0.3 };
+  const make = (params, chord = false) => {
+    const d = new ReedEpDSP({ springKernels, cabinetKernel, params: { tremoloOn: true, ...params } });
+    if (chord) {
+      [48, 52, 55, 58, 63, 67].forEach((midi, i) => d.event(on(midi, i + 1, 120)));
+    } else {
+      d.event(on(60, 1, 95));
+      d.event(on(64, 2, 80));
+    }
+    return d;
+  };
+  const N = 48000;
+  const twin = (monoParams, stereoParams, chord = false) => {
+    const m = new Float32Array(N), l = new Float32Array(N), r = new Float32Array(N);
+    make(monoParams, chord).render(m);
+    make(stereoParams, chord).renderStereo(l, r);
+    return { m, l, r };
+  };
+  anchor('d', () => {
+    const p = { ...full, tremoloStereo: 'off' };
+    const { m, l, r } = twin(p, p);
+    assert.deepEqual(l, m);
+    assert.deepEqual(r, m);
+    console.log('Tremolo stereo off: both channels exactly equal mono');
+  });
+  anchor('e', () => {
+    const { m, l, r } = twin({}, { tremoloStereo: '180' }, true);
+    let maxDiff = 0, monoPower = 0, pairPower = 0;
+    for (let i = 0; i < N; i++) {
+      maxDiff = Math.max(maxDiff, Math.abs(l[i] - r[i]));
+      monoPower += m[i] ** 2;
+      pairPower += ((l[i] + r[i]) * 0.5) ** 2;
+    }
+    const monoRms = Math.sqrt(monoPower / N), pairRms = Math.sqrt(pairPower / N);
+    const deviationPct = 100 * (pairRms / monoRms - 1);
+    console.log(JSON.stringify({ tremoloStereoBare: { maxDiff, monoRms, pairRms, deviationPct } }));
+    assert.deepEqual(l, m);
+    assert(maxDiff > 0.05, 'Bare stereo tremolo channels do not differ sufficiently');
+    assert(Math.abs(deviationPct) <= 20, 'Pair RMS differs by more than 20%');
+  });
+  anchor('f', () => {
+    const d = make({ ...full, tremoloStereo: '180', chorusStereo: true });
+    const l = new Float32Array(2 * N), r = new Float32Array(2 * N);
+    d.renderStereo(l, r, 0, N);
+    d.event(off(1)); d.event(off(2));
+    d.renderStereo(l, r, N, 2 * N);
+    assert(l.every(Number.isFinite) && r.every(Number.isFinite));
+    let maxDiff = 0, tailL = 0, tailR = 0;
+    for (let i = 0; i < N; i++) maxDiff = Math.max(maxDiff, Math.abs(l[i] - r[i]));
+    for (let i = N + 24000; i < 2 * N; i++) {
+      tailL = Math.max(tailL, Math.abs(l[i]));
+      tailR = Math.max(tailR, Math.abs(r[i]));
+    }
+    console.log(JSON.stringify({ tremoloStereoFull: { maxDiff, tailL, tailR } }));
+    assert(maxDiff > 0.02);
+    assert(tailL > 1e-4 && tailR > 1e-4);
+  });
+  function stereoTremoloBench(run, chorusStereo) {
+    const instrument = new ReedEpDSP({ springKernels, cabinetKernel, params: {
+      speaker: true, reverbOn: true, tremoloOn: true, tremoloMode: 'optical',
+      compOn: true, phaserOn: true, chorusOn: true, chorusStereo, tremoloStereo: '180', eqLow: 0.75, eqHigh: 0.25 } });
+    const outR = new Float32Array(128);
+    const times = [];
+    for (let block = -512; block < 3000; block++) {
+      const start = performance.now();
+      if (block % 128 === 0) {
+        instrument.event({ type: 'panic' });
+        instrument.event({ type: 'sustain', value: 127 });
+        for (let midi = 65; midi <= 96; midi++) instrument.event(on(midi, midi));
+      } else if (block % 4 === 0) {
+        const midi = 96 - ((block >> 2) & 15);
+        instrument.event(off(midi));
+        instrument.event(on(midi, midi));
+      }
+      instrument.renderStereo(out, outR);
+      if (block >= 0) times.push(performance.now() - start);
+      assert(out.every(Number.isFinite) && outR.every(Number.isFinite));
+      assert.equal(instrument.voices.filter(v => v.active).length, 32);
+    }
+    times.sort((a, b) => a - b);
+    const p99_ms = times[Math.ceil(times.length * .99) - 1];
+    console.log(JSON.stringify({ stereoTremoloAllOn: true, chorusStereo, run, targetVoices: 32, rate: 48000, block: 128,
+      blocks: times.length, p99_ms, max_ms: times.at(-1), deadlineMisses: times.filter(t => t > 128 / 48).length }));
+    assert(p99_ms <= 128 / 48, 'Stereo tremolo DSP exceeded the p99 quantum deadline');
+  }
+  for (const chorusStereo of [true, false]) {
+    for (let run = 0; run < 2; run++) anchor('g', () => stereoTremoloBench(run, chorusStereo));
+  }
+  if (failures.length) throw new AggregateError(failures, 'Stereo tremolo anchors failed');
+  console.log('Stereo tremolo anchors passed');
+}
+
+
+// Phaser mod: independently tick the reference all-pass chains, deriving R
+// from the current L phase each time, including across phase wrap.
+{
+  const { ReedEpEffects } = await import('../../effects-chain.js');
+  for (const [mode, shift] of [['90', 0.25], ['180', 0.5]]) {
+    const pairFx = new ReedEpEffects(48000), monoInFx = new ReedEpEffects(48000);
+    const lRef = new Phase90Phaser(48000), rRef = new Phase90Phaser(48000);
+    const pair = new Float64Array(2), monoIn = new Float64Array(2);
+    const params = { phaserOn: true, phaserStereo: mode, phaserRate: 0.5,
+      phaserStages: '6', phaserR28: true, phaserMix: 0.65 };
+    pairFx.configure(params);
+    monoInFx.configure(params);
+    for (const ref of [lRef, rRef]) {
+      ref.rateHz = 0.5;
+      ref.stages = 6;
+      ref.feedback = true;
+      ref.mix = 0.65;
+    }
+    let maxErrL = 0, maxErrR = 0, maxErrMonoIn = 0, lrDiff = 0;
+    for (let i = 0; i < 108000; i++) {
+      const x = Math.sin(i * 0.027) * 0.4 + Math.sin(i * 0.081) * 0.1;
+      rRef.phase = (lRef.phase + shift) % 1;
+      const l = lRef.tick(x), r = rRef.tick(x);
+      pairFx.tickPair(x, x, pair);
+      monoInFx.tickStereo(x, monoIn);
+      maxErrL = Math.max(maxErrL, Math.abs(pair[0] - l));
+      maxErrR = Math.max(maxErrR, Math.abs(pair[1] - r));
+      maxErrMonoIn = Math.max(maxErrMonoIn, Math.abs(monoIn[0] - l), Math.abs(monoIn[1] - r));
+      lrDiff = Math.max(lrDiff, Math.abs(l - r));
+    }
+    assert.equal(maxErrL, 0);
+    assert.equal(maxErrR, 0);
+    assert.equal(maxErrMonoIn, 0);
+    assert(lrDiff > 0);
+    console.log('phaser stereo', JSON.stringify({ mode, maxErrL, maxErrR, maxErrMonoIn, lrDiff }));
+  }
+}
+
+// Spring mod: compare wet-only by subtracting the identical dry render.
+// Move Decay mid-note to exercise the shared 20 ms interpolation rule.
+{
+const loadSpring = side => ['030', '050', '085', '100'].map(tag =>
+  readWav(join(lutDir, `ir_spring${side}_decay${tag}.wav`)).samples);
+const springStereoKernels = { a: loadSpring('A'), b: loadSpring('B') };
+  const frames = 48000, releaseAt = 9600, tailStart = 19200;
+  const capture = (params, kernels, mono = false) => {
+    const d = new ReedEpDSP({ springKernels, springStereoKernels: kernels, params });
+    const l = new Float32Array(frames), r = new Float32Array(frames);
+    const render = (from, to) => mono ? d.render(l, from, to) : d.renderStereo(l, r, from, to);
+    d.event(on(60, 1));
+    render(0, 4200);
+    d.setParams({ reverbDecay: 0.85 });
+    render(4200, releaseAt);
+    d.event(off(1));
+    render(releaseAt, frames);
+    return [l, r];
+  };
+  const [dry] = capture({}, null, true);
+  const [mono] = capture({ reverbOn: true }, null, true);
+  const [l, r] = capture({ reverbOn: true, reverbStereo: true }, springStereoKernels);
+  const [fallbackL, fallbackR] = capture({ reverbOn: true, reverbStereo: true },
+    { a: springStereoKernels.a, b: [] });
+  assert.deepEqual(fallbackL, mono);
+  assert.deepEqual(fallbackR, mono);
+  const [monoStereoL, monoStereoR] = capture({ reverbOn: true }, springStereoKernels);
+  assert.deepEqual(monoStereoL, mono);
+  assert.deepEqual(monoStereoR, mono);
+  let peakL = 0, peakR = 0, dot = 0, ll = 0, rr = 0, maxWetErr = 0;
+  for (let i = 0; i < frames; i++) {
+    const wl = l[i] - dry[i], wr = r[i] - dry[i];
+    maxWetErr = Math.max(maxWetErr, Math.abs((wl + wr) * 0.5 - (mono[i] - dry[i])));
+    if (i < tailStart) continue;
+    peakL = Math.max(peakL, Math.abs(wl));
+    peakR = Math.max(peakR, Math.abs(wr));
+    dot += wl * wr;
+    ll += wl * wl;
+    rr += wr * wr;
+  }
+  const correlation = dot / Math.sqrt(ll * rr);
+  const tolerance = 1e-7;
+  assert(peakL > 1e-5 && peakR > 1e-5 && correlation < 1);
+  assert(maxWetErr <= tolerance);
+  console.log('reverb stereo', JSON.stringify({ peakL, peakR, correlation, maxWetErr, tolerance }));
+  checkNewUnits({ springKernels, springStereoKernels, cabinetKernel });
+}

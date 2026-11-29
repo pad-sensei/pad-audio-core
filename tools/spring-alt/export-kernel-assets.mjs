@@ -14,15 +14,16 @@ const outDir = join(here, '..', '..', 'assets', 'spring-lut');
 mkdirSync(outDir, { recursive: true });
 const manifest = {
   source: 'build/wurli-spring-alt/lut/kernel_decay{030,050,085,100}.wav',
+  stereoSources: 'build/wurli-spring-alt/lut/ir_spring{A,B}_decay{030,050,085,100}.wav',
   format: 'float32 LE, mono, 48000 Hz, no header',
   files: {},
 };
-for (const tag of ['030', '050', '085', '100']) {
-  const { rate, samples } = readWav(join(lutDir, `kernel_decay${tag}.wav`));
+for (const side of ['', 'A', 'B']) for (const tag of ['030', '050', '085', '100']) {
+  const { rate, samples } = readWav(join(lutDir, `${side ? 'ir_spring' + side : 'kernel'}_decay${tag}.wav`));
   if (rate !== 48000) throw new Error('unexpected rate ' + rate);
   const buf = Buffer.alloc(samples.length * 4);
   for (let i = 0; i < samples.length; i++) buf.writeFloatLE(samples[i], i * 4);
-  const name = `kernel_decay${tag}.f32`;
+  const name = `kernel${side}_decay${tag}.f32`;
   writeFileSync(join(outDir, name), buf);
   manifest.files[name] = { samples: samples.length, seconds: samples.length / rate };
   console.log('WROTE', name, samples.length);

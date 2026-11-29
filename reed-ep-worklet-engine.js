@@ -9,7 +9,7 @@ function reedEpWorkletInit(ctx, masterDest) {
   state.ready = Promise.resolve().then(async () => {
     await ctx.audioWorklet.addModule(base + 'reed-ep-worklet-processor.js?v=' + (window.APP_VERSION || Date.now()));
     const node = new AudioWorkletNode(ctx, 'reed-ep-worklet-processor', {
-      numberOfInputs: 0, outputChannelCount: [1],
+      numberOfInputs: 0, outputChannelCount: [2],
     });
     node.onprocessorerror = () => { state.node = null; state.ready = Promise.resolve(false); };
     // GR meter feed from the processor, forwarded to the page as a
@@ -35,6 +35,21 @@ function reedEpWorkletInit(ctx, masterDest) {
         node.port.postMessage({ type: 'springKernels', kernels }, kernels);
       } catch (error) {
         console.warn('リード EP spring LUT unavailable', error);
+      }
+    })();
+    // Optional A/B returns. Failed loads leave the mono LUT path available.
+    (async () => {
+      try {
+        const load = side => Promise.all(['030', '050', '085', '100'].map(async tag => {
+          const name = `kernel${side}_decay${tag}.f32`;
+          const response = await fetch(base + 'assets/spring-lut/' + name);
+          if (!response.ok) throw new Error(name + ': ' + response.status);
+          return response.arrayBuffer();
+        }));
+        const [kernelsA, kernelsB] = await Promise.all([load('A'), load('B')]);
+        node.port.postMessage({ type: 'springStereoKernels', kernelsA, kernelsB }, [...kernelsA, ...kernelsB]);
+      } catch (error) {
+        console.warn('リード EP stereo spring LUT unavailable; using mono', error);
       }
     })();
     // Cabinet IR kernel (raw float32, 48 kHz), fetched the same way.

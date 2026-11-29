@@ -4,8 +4,8 @@ class ReedEpProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     if (sampleRate !== REED_EP_RATE) throw new Error('リード EP requires 48 kHz');
-    const { speaker, params, events = [], springKernels, cabinetKernel } = options.processorOptions || {};
-    this.dsp = new ReedEpDSP({ speaker, params, springKernels, cabinetKernel });
+    const { speaker, params, events = [], springKernels, springStereoKernels, cabinetKernel } = options.processorOptions || {};
+    this.dsp = new ReedEpDSP({ speaker, params, springKernels, springStereoKernels, cabinetKernel });
     this.grBlocks = 0;
     // Initial events support offline hosts without a MessagePort startup race.
     this.events = events.slice().sort((a, b) => a.frame - b.frame);
@@ -14,6 +14,10 @@ class ReedEpProcessor extends AudioWorkletProcessor {
       // they are not timeline events.
       if (data.type === 'springKernels') {
         this.dsp.setSpringKernels(data.kernels);
+        return;
+      }
+      if (data.type === 'springStereoKernels') {
+        this.dsp.setSpringStereoKernels(data.kernelsA, data.kernelsB);
         return;
       }
       // The cabinet IR kernel arrives the same way.
@@ -30,12 +34,8 @@ class ReedEpProcessor extends AudioWorkletProcessor {
   process(_inputs, [channels]) {
     const outL = channels[0];
     if (!outL) return true;
-    // The DSP renders the stereo pair directly: with the CE-1
-    // chorus's stereo mode on, the channels genuinely differ
-    // (dry left, wet right); every other configuration is the
-    // mono render duplicated, bit-identical. A single-channel
-    // output falls back to the mono render, which is the pair's
-    // left signal.
+    // Stereo output supports the optional splits. Mono output uses
+    // the original mono render, regardless of the stereo settings.
     const outR = channels[1] || null;
     const render = outR
       ? (from, to) => this.dsp.renderStereo(outL, outR, from, to)

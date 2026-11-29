@@ -18,10 +18,21 @@ export const REED_EP_PARAMS = Object.freeze({
   reverbOn: ['Reverb', false],
   reverbAmount: ['Rev Amount', 0.5, 0, 2, 0.01, 'knob'],
   reverbDecay: ['Rev Decay', 0.5, 0, 1, 0.01, 'knob'],
+  reverbStereo: ['Reverb Stereo', false],
   tremoloOn: ['Trem On/Off', false],
   tremoloMode: ['Trem Mode', 'optical', ['off', 'simple', 'optical']],
   tremoloDepth: ['T. Depth', 0.7, 0, 1, 0.01, 'knob'],
   tremoloFreq: ['T. Spd', 6, 1, 8, 0.01, 'Hz'],
+  tremoloStereo: ['Trem Stereo', 'off', ['off', '90', '180']],
+  autoOn: ['Auto Filter', false],
+  autoModel: ['Filter Model', 'moog', ['moog', 'crybaby', 'vox']],
+  autoSensitivity: ['Sensitivity', .50, 0, 1, .01, 'knob'],
+  autoAmount: ['Env Amount', 0, 0, 1, .01, 'knob'],
+  autoCutoff: ['Cutoff / Peak', 500, 15, 12000, 1, 'Hz'],
+  autoResonance: ['Resonance / Q', .50, 0, 1, .01, 'knob'],
+  autoDrive: ['Filter Drive', .25, 0, 1, .01, 'knob'],
+  autoSmooth: ['Env Smooth', false],
+  autoMix: ['Filter Mix', 1, 0, 1, .01, 'knob'],
   compOn: ['Comp dbx160', false],
   compThr: ['Comp Thr', -18, -50, 10, 0.5, 'dB'],
   compRatio: ['Comp Ratio', 4, 1, 120, 0.5, ':1'],
@@ -31,6 +42,7 @@ export const REED_EP_PARAMS = Object.freeze({
   phaserStages: ['Phaser Stages', '4', ['2', '4', '6']],
   phaserR28: ['Phaser R28', true],
   phaserMix: ['Phaser Mix', 0.5, 0, 1, 0.01, 'knob'],
+  phaserStereo: ['Phaser Stereo', 'off', ['off', '90', '180']],
   chorusOn: ['Chorus CE-1', false],
   chorusMode: ['Chorus Mode', 'chorus', ['chorus', 'vibrato']],
   chorusInt: ['Chorus Intensity', 0.4, 0, 1, 0.01, 'knob'],
@@ -39,6 +51,14 @@ export const REED_EP_PARAMS = Object.freeze({
   chorusStereo: ['Chorus Stereo', false],
   vibRate: ['Vibrato Rate', 5.5, 3.1, 11.1, 0.1, 'Hz'],
   vibDepth: ['Vibrato Depth', 0.5, 0, 1, 0.01, 'knob'],
+  echoOn: ['Tape Echo RE-201', false],
+  echoMode: ['Mode Selector', '1', Array.from({ length: 12 }, (_, i) => String(i + 1))],
+  echoRate: ['Repeat Rate', .50, 0, 1, .01, 'knob'],
+  echoIntensity: ['Intensity', .50, 0, 1, .01, 'knob'],
+  echoVolume: ['Echo Volume', .50, 0, 1, .01, 'knob'],
+  echoBass: ['Echo Bass', .50, 0, 1, .01, 'knob'],
+  echoTreble: ['Echo Treble', .50, 0, 1, .01, 'knob'],
+  echoStereo: ['Echo Stereo', false],
   eqLow: ['EQ Low', 0.5, 0, 1, 0.01, 'knob'],
   eqHigh: ['EQ High', 0.5, 0, 1, 0.01, 'knob'],
 });
@@ -118,14 +138,17 @@ export class ReedEpTremolo {
     this.opticalRamp = 1 / Math.round(rate * 0.180);
     this.rate = rate;
     this.photocell = new ReedEpPhotocell(rate);
+    this.photocellR = new ReedEpPhotocell(rate);
     this.reset();
   }
   reset() {
     this.phase = 0;
     this.photocell.reset();
+    this.photocellR.reset();
     this.simple = this.optical = 0;
   }
-  configure({ tremoloOn, tremoloMode, tremoloDepth, tremoloFreq }) {
+  configure({ tremoloOn, tremoloMode, tremoloDepth, tremoloFreq, tremoloStereo }) {
+    this.phaseOffset = tremoloStereo === '90' ? Math.PI / 2 : tremoloStereo === '180' ? Math.PI : 0;
     this.simpleTarget = tremoloOn && tremoloMode === 'simple' ? tremoloDepth : 0;
     this.opticalTarget = tremoloOn && tremoloMode === 'optical' ? tremoloDepth : 0;
     this.phaseStep = 2 * Math.PI * tremoloFreq / this.rate;
@@ -145,6 +168,24 @@ export class ReedEpTremolo {
     const cell = this.photocell.tick(ledDrive(sine, this.optical));
     return (1 - 0.5 * this.simple * (1 - sine)) *
       (this.optical === 0 ? 1 : feedbackGain(this.optical, cell) / bypassGain);
+  }
+  tickStereo(out) {
+    if (!this.phaseOffset) {
+      const g = this.tick();
+      out[0] = g;
+      out[1] = g;
+      return;
+    }
+    if (!(this.simple || this.optical || this.simpleTarget || this.opticalTarget)) {
+      out[0] = out[1] = 1;
+      return;
+    }
+    const phaseR = this.phase + this.phaseOffset;
+    out[0] = this.tick(); // The original ramps, phase advance and left LDR.
+    const sineR = 0.5 + 0.5 * Math.sin(phaseR);
+    const cellR = this.photocellR.tick(ledDrive(sineR, this.optical));
+    out[1] = (1 - 0.5 * this.simple * (1 - sineR)) *
+      (this.optical === 0 ? 1 : feedbackGain(this.optical, cellR) / bypassGain);
   }
 }
 
@@ -576,6 +617,8 @@ class ReedEpSpring {
     this.rampPos = 1;
     this.rampStep = 1 / Math.max(1, Math.round(fs * 0.020));
     this.engine = null; // built by setKernels
+    this.stereo = false;
+    this.engineA = this.engineB = null;
     this.inBuf = new Float32Array(SPRING_BLOCK);
     this.inPos = 0;
     this.outPos = 0;
@@ -587,17 +630,34 @@ class ReedEpSpring {
   // or raw ArrayBuffers (the worklet's processorOptions path delivers
   // buffers). Without kernels (or at other rates) the reverb stays
   // silent.
-  setKernels(kernels) {
+  prepareKernels(kernels) {
     const list = Array.isArray(kernels) ? kernels.map(k =>
       k instanceof Float32Array ? k
       : k instanceof ArrayBuffer ? new Float32Array(k) : null) : null;
     if (this.rate !== REED_EP_RATE || !list || list.length !== SPRING_LUT_ANCHORS.length
-        || list.some(k => !k || k.length === 0)) {
-      this.engine = null;
-      return;
+        || list.some(k => !k || k.length === 0)) return null;
+    return list;
+  }
+
+  setKernels(kernels) {
+    const list = this.prepareKernels(kernels);
+    this.engine = list ? new LutSpringEngine(list.map(prepareSpringKernel)) : null;
+    if (this.engine && !(this.stereo && this.engineA && this.engineB)) this.reset();
+  }
+
+  // Stereo return is a mod: the real 4AB3C1B-class tank is mono.
+  setStereoKernels(kernelsA, kernelsB) {
+    const a = this.prepareKernels(kernelsA), b = this.prepareKernels(kernelsB);
+    const wasStereo = this.engineA && this.engineB;
+    this.engineA = a && b ? new LutSpringEngine(a.map(prepareSpringKernel)) : null;
+    this.engineB = a && b ? new LutSpringEngine(b.map(prepareSpringKernel)) : null;
+    if (this.engineA) {
+      this.outBlocksA = SPRING_LUT_ANCHORS.map(() => new Float32Array(SPRING_BLOCK));
+      this.outBlocksB = SPRING_LUT_ANCHORS.map(() => new Float32Array(SPRING_BLOCK));
+    } else {
+      this.outBlocksA = this.outBlocksB = null;
     }
-    this.engine = new LutSpringEngine(list.map(prepareSpringKernel));
-    this.reset();
+    if (this.stereo && (wasStereo || this.engineA)) this.reset();
   }
 
   setDecay(value) {
@@ -623,6 +683,12 @@ class ReedEpSpring {
     this.rampFrom = this.targets.slice();
     this.rampPos = 1;
     if (this.engine) this.engine.reset();
+    if (this.engineA) {
+      this.engineA.reset();
+      this.engineB.reset();
+      for (const b of this.outBlocksA) b.fill(0);
+      for (const b of this.outBlocksB) b.fill(0);
+    }
     this.pristine = true;
   }
 
@@ -650,6 +716,44 @@ class ReedEpSpring {
       this.outPos = 0;
     }
     return wet;
+  }
+
+  // Duplicate the send/bookkeeping to leave the reference mono tick intact.
+  tickStereo(x, out) {
+    if (!this.stereo || !this.engineA || !this.engineB) {
+      const wet = this.tick(x);
+      out[0] = wet;
+      out[1] = wet;
+      return;
+    }
+    this.pristine = false;
+    const s = x * this.sendScale;
+    this.hpfLow += this.hpfA * (s - this.hpfLow);
+    this.inBuf[this.inPos] = s - this.hpfLow;
+    if (this.rampPos < 1) {
+      this.rampPos = Math.min(1, this.rampPos + this.rampStep);
+      const t = this.rampPos;
+      for (let k = 0; k < this.weights.length; k++)
+        this.weights[k] = this.rampFrom[k] + (this.targets[k] - this.rampFrom[k]) * t;
+    }
+    const w = this.weights, pos = this.outPos;
+    let left = 0, right = 0;
+    for (let k = 0; k < w.length; k++) {
+      left += w[k] * this.outBlocksA[k][pos];
+      right += w[k] * this.outBlocksB[k][pos];
+    }
+    // Use unity per calibrated spring: (A + B) / 2 matches the mono
+    // return, which applies 0.5 to the pre-summed A+B kernel.
+    out[0] = left;
+    out[1] = right;
+    this.inPos++;
+    this.outPos++;
+    if (this.inPos === SPRING_BLOCK) {
+      this.engineA.processBlock(this.inBuf, this.outBlocksA);
+      this.engineB.processBlock(this.inBuf, this.outBlocksB);
+      this.inPos = 0;
+      this.outPos = 0;
+    }
   }
 }
 
@@ -881,7 +985,7 @@ export class ReedEpCabinet {
 
 
 export class ReedEpDSP {
-  constructor({ speaker, params, evaluationRate = REED_EP_RATE, springKernels, cabinetKernel } = {}) {
+  constructor({ speaker, params, evaluationRate = REED_EP_RATE, springKernels, springStereoKernels, cabinetKernel } = {}) {
     // Higher rates are for offline alias comparisons only.
     const rate = evaluationRate;
     this.rate = rate;
@@ -898,11 +1002,14 @@ export class ReedEpDSP {
     }
     this.tremolo = new ReedEpTremolo(rate);
     this.effects = new ReedEpEffects(rate);
+    this.tremGain = new Float64Array(2);
     this.fxPair = new Float64Array(2); // scratch for effects.tickStereo
     this.outputEq = new ReedEpOutputEq(rate);
     this.outputEqR = new ReedEpOutputEq(rate);
     this.spring = new ReedEpSpring(rate);
     if (springKernels) this.spring.setKernels(springKernels);
+    if (springStereoKernels) this.setSpringStereoKernels(springStereoKernels.a, springStereoKernels.b);
+    this.springPair = new Float64Array(2);
     this.reverbAmount = 0;
     this.reverbStep = 1 / Math.max(1, Math.round(rate * 0.020));
     this.params = {};
@@ -950,7 +1057,9 @@ export class ReedEpDSP {
     if (next.reverbDecay !== (prev.reverbDecay ?? REED_EP_DEFAULTS.reverbDecay))
       this.spring.setDecay(next.reverbDecay);
     this.spring.sendScale = next.level > 0 ? 1 / next.level : 1;
-    if (!(next.reverbOn && next.reverbAmount) && prev.reverbOn && prev.reverbAmount) {
+    const stereoChanged = next.reverbStereo !== (prev.reverbStereo ?? REED_EP_DEFAULTS.reverbStereo);
+    if (stereoChanged || (!(next.reverbOn && next.reverbAmount) && prev.reverbOn && prev.reverbAmount)) {
+      this.spring.stereo = next.reverbStereo;
       this.spring.reset();
       this.reverbAmount = 0;
     }
@@ -965,6 +1074,9 @@ export class ReedEpDSP {
   // engine fetches them); the reverb is silent until they are set.
   setSpringKernels(kernels) {
     this.spring.setKernels(kernels);
+  }
+  setSpringStereoKernels(a, b) {
+    this.spring.setStereoKernels(a, b);
   }
   // Host-supplied cabinet IR kernel (48 kHz Float32Array). May
   // arrive after construction (worklet engine fetches it); until
@@ -1081,31 +1193,18 @@ export class ReedEpDSP {
       out[i] = this.outputEq.active ? this.outputEq.tick(y) : y;
     }
   }
-  // Stereo form of render(): identical up to the effects chain,
-  // where the CE-1 chorus can split the line into the unit's two
-  // jacks (dry to the left, wet to the right; see
-  // Ce1Chorus.tickStereo in effects-chain.js). Downstream of the
-  // split the pair is the same instrument in two channels, not
-  // two instruments:
-  //   cabinet -- the same IR convolution per channel. The model
-  //     is one physical cabinet response; each half of the split
-  //     passes it identically, on its own engine instance.
-  //   spring -- the tank is a single mono device. It is fed the
-  //     pair's mean: for the CE-1 split that is (dry + wet) / 2,
-  //     and for an unsplit pair it is exactly the mono send, so
-  //     with the chorus stereo off this method is bit-identical
-  //     to render() on both channels. Its tail returns equally
-  //     to both channels -- a mono tank's tail has no left/right.
-  //   output EQ -- one control set (the panel's), two instances
-  //     with identical coefficients, one per channel.
-  // render() above stays the mono reference: it is the pair's
-  // left signal whenever the line is unsplit, and the mono mix
-  // (the unit's mono jack with the stereo jack empty) otherwise.
+  // Stereo form of render(). Tremolo and the Phase 90 mod may split
+  // the line before the CE-1's dry/left and wet/right jack split.
+  // Cabinet and output EQ keep independent state with shared settings.
+  // Spring: send the line midpoint. Return mono wet to both channels
+  // by default, or one spring per channel in the optional stereo mod.
+  // render() remains the mono reference.
   renderStereo(outL, outR, start = 0, end = outL.length, pickupOut = null) {
     const { speaker, reverbOn, reverbAmount } = this.params;
     const spring = reverbOn && reverbAmount ? this.spring : null;
     const node = this.params.electrics === 'node' ? this.electricsNode : null;
     const pair = this.fxPair;
+    const splitTremolo = this.params.tremoloStereo !== 'off';
     for (let i = start; i < end; i++) {
       let sum = 0, rawSum = 0;
       for (const v of this.voices) if (v.active) {
@@ -1119,15 +1218,30 @@ export class ReedEpDSP {
         if (--v.fade === 0) v.active = false;
       }
       if (pickupOut) pickupOut[i] = sum;
-      const electric = node
-        ? node.tick(rawSum, this.params.elecNoise, this.params.elecHum,
-            this.params.level) * this.tremolo.tick()
-        : this.electric.tick(sum) * this.tremolo.tick();
-      let lineL = electric, lineR = electric;
-      if (this.effects.active) {
-        this.effects.tickStereo(electric, pair);
-        lineL = pair[0];
-        lineR = pair[1];
+      let lineL, lineR;
+      if (splitTremolo) {
+        const src = node
+          ? node.tick(rawSum, this.params.elecNoise, this.params.elecHum, this.params.level)
+          : this.electric.tick(sum);
+        this.tremolo.tickStereo(this.tremGain);
+        lineL = src * this.tremGain[0];
+        lineR = src * this.tremGain[1];
+        if (this.effects.active) {
+          this.effects.tickPair(lineL, lineR, pair);
+          lineL = pair[0];
+          lineR = pair[1];
+        }
+      } else {
+        const electric = node
+          ? node.tick(rawSum, this.params.elecNoise, this.params.elecHum,
+              this.params.level) * this.tremolo.tick()
+          : this.electric.tick(sum) * this.tremolo.tick();
+        lineL = lineR = electric;
+        if (this.effects.active) {
+          this.effects.tickStereo(electric, pair);
+          lineL = pair[0];
+          lineR = pair[1];
+        }
       }
       const dryL = speaker ? this.cabinet.tick(lineL) : lineL;
       const dryR = speaker ? this.cabinetR.tick(lineR) : lineR;
@@ -1135,9 +1249,9 @@ export class ReedEpDSP {
       if (spring) {
         const step = this.reverbStep;
         this.reverbAmount += Math.max(-step, Math.min(step, reverbAmount - this.reverbAmount));
-        const wet = spring.tick((lineL + lineR) * 0.5);
-        yL = dryL + this.reverbAmount * wet;
-        yR = dryR + this.reverbAmount * wet;
+        spring.tickStereo((lineL + lineR) * 0.5, this.springPair);
+        yL = dryL + this.reverbAmount * this.springPair[0];
+        yR = dryR + this.reverbAmount * this.springPair[1];
       } else {
         yL = dryL;
         yR = dryR;

@@ -124,3 +124,35 @@ fields are accepted by `new ReedEpDSP({ params })` and the optional JSON argumen
 to `tools/reed-ep-render/render.mjs`. Level defaults to the audition gain. For
 legacy hosts, an explicit note gain is used instead until Level is explicitly
 set, never multiplied by it. Panic clears sound and optical history, not settings.
+
+Two-channel output also supports the optional Phaser Stereo mod
+(`phaserStereo` = `'off'` / `'90'` / `'180'`, default `'off'`) and
+Reverb Stereo mod (`reverbStereo`, boolean, default `false`). Both
+original devices are mono. The reverb falls back to the mono wet return
+without both A/B kernel sets. Offline hosts can supply
+`springStereoKernels: { a, b }` in processorOptions or the DSP constructor.
+The engine transfers them with the out-of-band
+`{ type: 'springStereoKernels', kernelsA, kernelsB }` port message.
+Each set has four 48 kHz float32 decay anchors (030, 050, 085, 100).
+
+### Reed EP auto filter and tape echo (v20 prototype)
+
+The same validated parameter patch is accepted by the offline DSP and the
+worklet. No new port messages or assets are required. Signal order is
+auto filter → compressor → phaser → chorus → tape echo → cabinet/spring split.
+Both added stages are disabled by default and are not clocked while disabled.
+
+| Parameter | Values (default) |
+| --- | --- |
+| autoOn / autoModel | false / moog, crybaby, vox (moog) |
+| autoSensitivity / autoAmount | 0–1 (.50 / 0) |
+| autoCutoff / autoResonance | 15–12000 Hz / 0–1 (500 / .50); for wah, Cutoff is a shared pedal-travel control, not a calibrated Hz readout |
+| autoDrive / autoSmooth / autoMix | 0–1 (.25, Moog only) / false / 0–1 (1) |
+| echoOn / echoMode | false / strings '1'–'12' ('1'); mode 12 is dry |
+| echoRate / echoIntensity / echoVolume | 0–1 (.50) |
+| echoBass / echoTreble / echoStereo | 0–1 (.50) / 0–1 (.50) / false |
+
+One summed detector drives both auto-filter channels. Wah envelope control,
+common Q, and stereo wet tape panning are prototype adaptations. RE-201's
+internal spring is not modeled here. Stereo retains the mono tape/feedback
+path and splits the wet signal only. Panic clears transport and filter states.

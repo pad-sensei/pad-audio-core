@@ -1,5 +1,6 @@
 {
   "source": "build/wurli-spring-alt/lut/kernel_decay{030,050,085,100}.wav",
+  "stereoSources": "build/wurli-spring-alt/lut/ir_spring{A,B}_decay{030,050,085,100}.wav",
   "format": "float32 LE, mono, 48000 Hz, no header",
   "files": {
     "kernel_decay030.f32": {
@@ -15,6 +16,38 @@
       "seconds": 5
     },
     "kernel_decay100.f32": {
+      "samples": 480000,
+      "seconds": 10
+    },
+    "kernelA_decay030.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelA_decay050.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelA_decay085.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelA_decay100.f32": {
+      "samples": 480000,
+      "seconds": 10
+    },
+    "kernelB_decay030.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelB_decay050.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelB_decay085.f32": {
+      "samples": 240000,
+      "seconds": 5
+    },
+    "kernelB_decay100.f32": {
       "samples": 480000,
       "seconds": 10
     }
