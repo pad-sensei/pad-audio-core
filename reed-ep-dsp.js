@@ -337,36 +337,55 @@ export class ReedEpElectrics {
 // shift. At rates other than 48 kHz the LUT does not apply (the
 // higher evaluation rates are for offline alias comparisons with
 // the reverb off): tick() returns 0.
-function reedEpFft(re, im, invert) {
-  const n = re.length;
+const _fftPlanCache = new Map();
+function getFftPlan(n) {
+  let plan = _fftPlanCache.get(n);
+  if (plan) return plan;
+  const bitrev = new Uint32Array(n);
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;
     for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
+    bitrev[i] = j;
+  }
+  const cosFwd = new Float64Array(n >> 1);
+  const sinFwd = new Float64Array(n >> 1);
+  for (let k = 0; k < (n >> 1); k++) {
+    const a = -2 * Math.PI * k / n;
+    cosFwd[k] = Math.cos(a);
+    sinFwd[k] = Math.sin(a);
+  }
+  plan = { bitrev, cosFwd, sinFwd, invN: 1 / n };
+  _fftPlanCache.set(n, plan);
+  return plan;
+}
+function reedEpFft(re, im, invert) {
+  const n = re.length;
+  const { bitrev, cosFwd, sinFwd, invN } = getFftPlan(n);
+  for (let i = 1; i < n; i++) {
+    const j = bitrev[i];
     if (i < j) {
       const tr = re[i]; re[i] = re[j]; re[j] = tr;
       const ti = im[i]; im[i] = im[j]; im[j] = ti;
     }
   }
+  const sign = invert ? -1 : 1;
   for (let len = 2; len <= n; len <<= 1) {
-    const ang = (invert ? 2 : -2) * Math.PI / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
     const half = len >> 1;
+    const step = n / len;
     for (let i = 0; i < n; i += len) {
-      let cwr = 1, cwi = 0;
-      for (let k = 0; k < half; k++) {
-        const ur = re[i + k], ui = im[i + k];
-        const vr = re[i + k + half] * cwr - im[i + k + half] * cwi;
-        const vi = re[i + k + half] * cwi + im[i + k + half] * cwr;
-        re[i + k] = ur + vr; im[i + k] = ui + vi;
-        re[i + k + half] = ur - vr; im[i + k + half] = ui - vi;
-        const nwr = cwr * wr - cwi * wi;
-        cwi = cwr * wi + cwi * wr;
-        cwr = nwr;
+      for (let k = 0, tw = 0; k < half; k++, tw += step) {
+        const cwr = cosFwd[tw], cwi = sign * sinFwd[tw];
+        const ik = i + k, ikh = ik + half;
+        const ur = re[ik], ui = im[ik];
+        const vr = re[ikh] * cwr - im[ikh] * cwi;
+        const vi = re[ikh] * cwi + im[ikh] * cwr;
+        re[ik] = ur + vr; im[ik] = ui + vi;
+        re[ikh] = ur - vr; im[ikh] = ui - vi;
       }
     }
   }
-  if (invert) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+  if (invert) for (let i = 0; i < n; i++) { re[i] *= invN; im[i] *= invN; }
 }
 
 const SPRING_LUT_ANCHORS = [0.30, 0.50, 0.85, 1.00];

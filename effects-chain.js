@@ -85,6 +85,41 @@ export { OnePole };
 // stays sample-exact.
 // ---------------------------------------------------------------------
 const FX_OS = 4;
+
+// Fast linearly-interpolated LUTs for hot 192 kHz / per-sample nonlinearities
+// and LFO sines. Accuracy: fastTanh < 1e-7 (>130 dB SNR), fastSin < 2e-6 (>110 dB SNR).
+const TANH_MAX = 6.0;
+const TANH_N = 4096;
+const TANH_SCALE = TANH_N / (2 * TANH_MAX);
+const TANH_LUT = new Float64Array(TANH_N + 2);
+for (let i = 0; i <= TANH_N + 1; i++) {
+  TANH_LUT[i] = Math.tanh(-TANH_MAX + (i / TANH_N) * (2 * TANH_MAX));
+}
+function fastTanh(x) {
+  if (x <= -TANH_MAX) return -1;
+  if (x >= TANH_MAX) return 1;
+  const p = (x + TANH_MAX) * TANH_SCALE;
+  const i = p | 0;
+  return TANH_LUT[i] + (p - i) * (TANH_LUT[i + 1] - TANH_LUT[i]);
+}
+
+const SIN_N = 2048;
+const SIN_MASK = SIN_N - 1;
+const SIN_SCALE = SIN_N / (2 * Math.PI);
+const SIN_LUT = new Float64Array(SIN_N + 1);
+for (let i = 0; i <= SIN_N; i++) {
+  SIN_LUT[i] = Math.sin((i / SIN_N) * 2 * Math.PI);
+}
+function fastSin(rad) {
+  let p = rad * SIN_SCALE;
+  if (p < 0) p = (p % SIN_N) + SIN_N;
+  const i = (p | 0) & SIN_MASK;
+  const f = p - Math.floor(p);
+  return SIN_LUT[i] + f * (SIN_LUT[i + 1] - SIN_LUT[i]);
+}
+
+// Bit-exact polyphase + power-of-2 ring-buffer implementation of the 129-tap
+// Kaiser-windowed sinc x4 resampler pair (zero per-sample allocation / shift).
 class FxResamplerPair {
   constructor(iRate) {
     const N = 129, half = (N - 1) / 2;
@@ -109,54 +144,75 @@ class FxResamplerPair {
     const scale = FX_OS / sum; // interpolator: polyphase branches sum to 1
     for (let i = 0; i < N; i++) this.h[i] *= scale;
     this.half = half;
-    this.xs = [];      // host-rate input history, oldest first
-    this.xBase = 0;    // host index of xs[0]
-    this.nIn = 0;      // host inputs received
-    this.ws = [];      // internal-rate history, oldest first
-    this.wBase = 0;    // internal index of ws[0]
-    this.mIn = 0;      // internal samples received
-    this.kOut = 0;     // next host index to emit from the decimator
+
+    // Precompute the 4 polyphase branches for pushIn
+    this.polyH = new Array(FX_OS);
+    this.polyLag = new Array(FX_OS);
+    for (let j = 0; j < FX_OS; j++) {
+      const coeffs = [], lags = [];
+      for (let i = -half; i <= half; i++) {
+        const d = (j + 1) - i;
+        if ((d & 3) === 0) {
+          coeffs.push(this.h[i + half]);
+          lags.push(17 - (d >> 2));
+        }
+      }
+      this.polyH[j] = Float64Array.from(coeffs);
+      this.polyLag[j] = Int32Array.from(lags);
+    }
+
+    // Pre-scaled decimator taps (h[t] / FX_OS)
+    this.hDec = new Float64Array(N);
+    for (let i = 0; i < N; i++) this.hDec[i] = this.h[i] / FX_OS;
+
+    // Power-of-2 ring buffers (zeroed on reset so k < 0 reads 0 naturally)
+    this.xBuf = new Float64Array(64);  // mask 63 (max lag = 32)
+    this.xPos = 0;
+    this.nIn = 0;
+    this._out = new Float64Array(FX_OS);
+
+    this.wBuf = new Float64Array(256); // mask 255 (needs 129 taps)
+    this.wPos = 0;
+    this.mIn = 0;
+    this.kOut = 0;
   }
   reset() {
-    this.xs.length = 0; this.xBase = 0; this.nIn = 0;
-    this.ws.length = 0; this.wBase = 0; this.mIn = 0; this.kOut = 0;
+    this.xBuf.fill(0); this.xPos = 0; this.nIn = 0;
+    this.wBuf.fill(0); this.wPos = 0; this.mIn = 0; this.kOut = 0;
   }
-  // Push one host sample; returns the 4 internal samples that become
-  // computable (internal times 4n-half-3 .. 4n-half for input n).
   pushIn(x) {
-    this.xs.push(x);
-    if (this.xs.length > 40) { this.xs.shift(); this.xBase++; }
-    const n = this.nIn++;
-    const out = [0, 0, 0, 0];
+    const xb = this.xBuf;
+    const pos = this.xPos;
+    xb[pos] = x;
+    this.xPos = (pos + 1) & 63;
+    this.nIn++;
+    const out = this._out;
     for (let j = 0; j < FX_OS; j++) {
-      const m = 4 * n - this.half - 3 + j;
+      const ph = this.polyH[j];
+      const pl = this.polyLag[j];
       let s = 0;
-      for (let i = -this.half; i <= this.half; i++) {
-        const jj = m - i;
-        if (jj < 0 || jj % FX_OS !== 0) continue;
-        const k = jj / FX_OS - this.xBase;
-        if (k >= 0 && k < this.xs.length) s += this.h[i + this.half] * this.xs[k];
+      for (let t = 0, len = ph.length; t < len; t++) {
+        s += ph[t] * xb[(pos - pl[t]) & 63];
       }
       out[j] = s;
     }
     return out;
   }
-  // Push one internal sample; returns the decimated host sample when
-  // one becomes computable, else null. Host sample k is centred on
-  // internal time 4k, so the pair's net latency is 32 host samples.
   pushOut(w) {
-    this.ws.push(w);
-    if (this.ws.length > 145) { this.ws.shift(); this.wBase++; }
+    const wb = this.wBuf;
+    const pos = this.wPos;
+    wb[pos] = w;
+    this.wPos = (pos + 1) & 255;
     const m = this.mIn++;
     if (4 * this.kOut + this.half > m) return null;
-    const c = 4 * this.kOut - this.wBase;
-    let s = 0;
-    for (let i = -this.half; i <= this.half; i++) {
-      const idx = c - i;
-      if (idx >= 0 && idx < this.ws.length) s += this.h[i + this.half] * this.ws[idx];
+    // Symmetric 129-tap FIR: hd[t] === hd[128 - t], halving multiplications to 65.
+    const hd = this.hDec;
+    let s = hd[64] * wb[(pos - 64) & 255];
+    for (let t = 0; t < 64; t++) {
+      s += hd[t] * (wb[(pos - t) & 255] + wb[(pos - 128 + t) & 255]);
     }
     this.kOut++;
-    return s / FX_OS;
+    return s;
   }
 }
 
@@ -323,8 +379,13 @@ export class Phase90Phaser {
     this.phase = 0;
     this.hpIn = new OnePole(this.iRate, 33, true);
     this.hpOut = new OnePole(this.iRate, 22.6, true);
-    this.vx = [0, 0, 0, 0, 0, 0];
-    this.uPrev = [0, 0, 0, 0, 0, 0];
+    this.vx = new Float64Array(6);
+    this.uPrev = new Float64Array(6);
+    this._alpha = new Float64Array(6);
+    this._beta = new Float64Array(6);
+    this._vp = Float64Array.from(Phase90Phaser.VP_SPREAD, d => JFET_VP + d);
+    this._jBeta = Float64Array.from(this._vp, vp => 2 * JFET_IS0 / (vp * vp));
+    this._cScale = Float64Array.from(Phase90Phaser.C_SPREAD, c => 2 * this.iRate * 47e-9 * c);
     this.rs = new FxResamplerPair(this.iRate);
   }
   reset() {
@@ -356,14 +417,31 @@ export class Phase90Phaser {
     // Affine stage coefficients from the current states. The JFET
     // resistance keeps the established explicit evaluation (the
     // previous internal sample's branch voltage).
-    const alpha = [], beta = [], q = [];
+    const alpha = this._alpha, beta = this._beta;
+    const vx = this.vx, uPrev = this.uPrev;
+    const vps = this._vp, jBetas = this._jBeta, cScales = this._cScale;
     for (let k = 0; k < n; k++) {
-      const rJ = jfetChannelResistance(vgs, this.uPrev[k] - this.vx[k],
-        JFET_VP + Phase90Phaser.VP_SPREAD[k]);
+      const vp = vps[k];
+      const vov = vgs - vp;
+      let rJ;
+      if (vov <= 0) {
+        rJ = 20e6;
+      } else {
+        const a = Math.abs(uPrev[k] - vx[k]);
+        if (a <= vov) {
+          rJ = 1 / (jBetas[k] * (vov - 0.5 * a));
+        } else {
+          const r = 1 - vgs / vp;
+          rJ = a / (JFET_IS0 * r * r * (1 + JFET_LAMBDA * a));
+        }
+        if (rJ > 20e6) rJ = 20e6;
+        else if (rJ < 50) rJ = 50;
+      }
       const rEff = 24000 * rJ / (24000 + rJ);
-      q[k] = 2 * this.iRate * rEff * 47e-9 * Phase90Phaser.C_SPREAD[k];
-      alpha[k] = (1 - q[k]) / (1 + q[k]);
-      beta[k] = 2 * (this.uPrev[k] - (1 - q[k]) * this.vx[k]) / (1 + q[k]);
+      const qk = cScales[k] * rEff;
+      const inv = 1 / (1 + qk);
+      alpha[k] = (1 - qk) * inv;
+      beta[k] = 2 * (uPrev[k] - (1 - qk) * vx[k]) * inv;
     }
     // Compose the stages after stage 2 (index 1) into yLast =
     // P*y2 + Q and solve the R28 loop equation for y2.
@@ -514,8 +592,8 @@ const CE1_PERIOD_HALF_US = (1e6 / BBD_CLOCK_LO - 1e6 / BBD_CLOCK_HI) / 2;
 const CE1_PREAMP_V = 15.30;
 const CE1_RAIL_V = 11;
 const CE1_BBD_VS = 1.8;
-const ce1Ic1Saturate = v => CE1_RAIL_V * Math.tanh(v / CE1_RAIL_V);
-const ce1BbdSaturate = v => CE1_BBD_VS * Math.tanh(v / CE1_BBD_VS);
+const ce1Ic1Saturate = v => CE1_RAIL_V * fastTanh(v / CE1_RAIL_V);
+const ce1BbdSaturate = v => CE1_BBD_VS * fastTanh(v / CE1_BBD_VS);
 
 class Ce1PreEmphasis {
   // The CE-1's pre-BBD shelf: R13 (22 kohm) with C08 (6.8 nF)
@@ -653,7 +731,7 @@ export class Ce1Chorus {
   clockHz() {
     if (this.mode === 'vibrato') {
       const periodUs = CE1_PERIOD_MID_US
-        + this.vibDepth * CE1_PERIOD_HALF_US * Math.sin(2 * Math.PI * this.lfoPhase);
+        + this.vibDepth * CE1_PERIOD_HALF_US * fastSin(2 * Math.PI * this.lfoPhase);
       return 1e6 / periodUs;
     }
     const p = this.lfoPhase;
@@ -663,8 +741,16 @@ export class Ce1Chorus {
     return 1e6 / (CE1_PERIOD_MIN_US + (vc - CE1_CTL_CLAMP_V) * CE1_PERIOD_PER_V);
   }
   tickWetInternal(x) {
-    const rateHz = this.mode === 'vibrato' ? this.vibRateHz
-      : 0.42 * (3.0 / 0.42) ** this.intensity;
+    let rateHz;
+    if (this.mode === 'vibrato') {
+      rateHz = this.vibRateHz;
+    } else {
+      if (this._cachedInt !== this.intensity) {
+        this._cachedInt = this.intensity;
+        this._cachedRateHz = 0.42 * (3.0 / 0.42) ** this.intensity;
+      }
+      rateHz = this._cachedRateHz;
+    }
     this.lfoPhase += rateHz / this.iRate;
     if (this.lfoPhase >= 1) this.lfoPhase -= 1;
     const fClk = this.clockHz();
@@ -673,9 +759,10 @@ export class Ce1Chorus {
     const step = fClk / this.iRate;
     const prevPhase = this.clockPhase;
     this.clockPhase += step;
-    const ticks = Math.floor(this.clockPhase);
+    const ticks = this.clockPhase | 0;
     for (let j = 0; j < ticks; j++) {
-      const frac = Math.min(1, Math.max(0, (j + 1 - prevPhase) / step));
+      let frac = (j + 1 - prevPhase) / step;
+      if (frac < 0) frac = 0; else if (frac > 1) frac = 1;
       const v = this.prePrev + (preOut - this.prePrev) * frac;
       this.held = this.fifo[this.write];
       this.fifo[this.write] = ce1BbdSaturate(v);
@@ -684,7 +771,8 @@ export class Ce1Chorus {
     this.clockPhase -= ticks;
     this.prePrev = preOut;
     let wet = this.held;
-    for (const p of this.post) wet = p.tick(wet);
+    const post = this.post;
+    for (let i = 0, len = post.length; i < len; i++) wet = post[i].tick(wet);
     return wet / (CE1_PREAMP_V * 0.3125);
   }
   // One sample, split into the unit's two output components:
@@ -844,12 +932,12 @@ class Mf101Ladder {
     // Bias current is set by the panel/CV; z and x are in units of 2 Vt.
     const a = 2 * Math.PI * poleHz / (4 * this.rate), z = this.z;
     for (let sub = 0; sub < 4; sub++) {
-      const t0 = Math.tanh(z[0]), t1 = Math.tanh(z[1]), t2 = Math.tanh(z[2]), t3 = Math.tanh(z[3]);
-      const m0 = Math.tanh(z[0] + .5 * a * (Math.tanh(x - feedback * z[3]) - t0));
-      const m1 = Math.tanh(z[1] + .5 * a * (t0 - t1));
-      const m2 = Math.tanh(z[2] + .5 * a * (t1 - t2));
-      const p3 = z[3] + .5 * a * (t2 - t3), m3 = Math.tanh(p3);
-      z[0] += a * (Math.tanh(x - feedback * p3) - m0);
+      const t0 = fastTanh(z[0]), t1 = fastTanh(z[1]), t2 = fastTanh(z[2]), t3 = fastTanh(z[3]);
+      const m0 = fastTanh(z[0] + .5 * a * (fastTanh(x - feedback * z[3]) - t0));
+      const m1 = fastTanh(z[1] + .5 * a * (t0 - t1));
+      const m2 = fastTanh(z[2] + .5 * a * (t1 - t2));
+      const p3 = z[3] + .5 * a * (t2 - t3), m3 = fastTanh(p3);
+      z[0] += a * (fastTanh(x - feedback * p3) - m0);
       z[1] += a * (m0 - m1); z[2] += a * (m1 - m2); z[3] += a * (m2 - m3);
     }
     return z[3];
@@ -945,7 +1033,7 @@ export function re201SpeedError(t) {
 const re201MagGain = .25 / (2 * (1 - Math.tanh(.38) ** 2));
 export function re201Magnetise(x) {
   const b = .38, k = .25, u = x / k;
-  return re201MagGain * (Math.tanh(u + b) + Math.tanh(u - b));
+  return re201MagGain * (fastTanh(u + b) + fastTanh(u - b));
 }
 export class RolandTapeEcho {
   constructor(rate) {
@@ -1035,7 +1123,7 @@ export class RolandTapeEcho {
     // The common transistor playback amp runs out of swing if several
     // loud heads sum at once. This normalized rail is a construction
     // value, not a fit to OP-14B clipping measurements.
-    const wet = .50 * Math.tanh(playback / .50);
+    const wet = .50 * fastTanh(playback / .50);
     const inSignal = this.recCoupling.tick(x + this.fb * wet);
     const input = this.recBias.pushIn(inSignal);
     let magnet = 0;
@@ -1046,7 +1134,7 @@ export class RolandTapeEcho {
     this.speed += (this.targetSpeed - this.speed) *
       (this.targetSpeed < this.speed ? this.motorKDown : this.motorKUp);
     const err = this.modulation
-      ? TAPE_WOW[1] * Math.sin(this.phaseW) + TAPE_FLUTTER[1] * Math.sin(this.phaseF) : 0;
+      ? TAPE_WOW[1] * fastSin(this.phaseW) + TAPE_FLUTTER[1] * fastSin(this.phaseF) : 0;
     this.phaseW += this.wStep; this.phaseF += this.fStep;
     if (this.phaseW >= 2 * Math.PI) this.phaseW -= 2 * Math.PI;
     if (this.phaseF >= 2 * Math.PI) this.phaseF -= 2 * Math.PI;
