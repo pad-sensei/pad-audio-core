@@ -1136,7 +1136,11 @@ export class ReedEpDSP {
       const k = this.keys[midi - 33];
       const amp = bark * (velFloor + (1 - velFloor) *
         ((Math.min(127, Math.max(1, velocity)) - 1) / 126) ** touch) * k.drive;
-      Object.assign(slot, { active: true, midi, id, gain, amp, x: 0, y: amp, k, d: k.hold, up: false, fade: 0 });
+      // Register-dependent felt-hammer contact onset ramp (~2.6 ms bass -> ~1.1 ms treble)
+      // eliminates the 0-ms step-function click through the 880 Hz electric HPF.
+      const onsetMs = 2.6 - 1.5 * ((midi - 33) / 63);
+      const onsetLen = Math.max(16, Math.round(this.rate * onsetMs / 1000));
+      Object.assign(slot, { active: true, midi, id, gain, amp, x: 0, y: amp, k, d: k.hold, up: false, fade: 0, onsetPos: 0, onsetLen });
     } else if (type === 'off') {
       for (const v of this.voices) if (v.active && v.id === id && !v.up) {
         v.up = true;
@@ -1162,7 +1166,14 @@ export class ReedEpDSP {
     }
   }
   tickVoice(v) {
-    const at = Math.max(0, Math.min(TABLE_LAST, (v.x + this.params.bark) * this.tableScale));
+    let disp = v.x;
+    if (v.onsetPos < v.onsetLen) {
+      const t = v.onsetPos / v.onsetLen;
+      // Smooth raised-cosine felt contact ramp (0 -> 1)
+      disp *= 0.5 - 0.5 * Math.cos(Math.PI * t);
+      v.onsetPos++;
+    }
+    const at = Math.max(0, Math.min(TABLE_LAST, (disp + this.params.bark) * this.tableScale));
     const i = Math.min(TABLE_LAST - 1, at | 0);
     const table = this.pickup;
     const gain = !this.explicitLevel && Number.isFinite(v.gain) ? v.gain : this.params.level;
