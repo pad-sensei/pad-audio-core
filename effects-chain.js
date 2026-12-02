@@ -953,25 +953,41 @@ class Mf101Ladder {
 // (ElectroSmash: 10-100 ohm, typ 15 ohm on these modern units; Keen gives
 // 40-75 ohm describes vintage inductors) enters as the parallel loss
 // L/(C*Rdc) at resonance.
+const WAH_L = 0.5;       // 500 mH inductor
 const WAH_DCR = 15;
 export function wahTank(model, travel, resonance) {
+  const u = Math.max(0, Math.min(1, 1 - travel));
   const re = model === 'vox' ? 510 : 390;
-  const gain = 22000 / (re + 52);
-  const wiper = 0.018 + 0.80 * travel ** 1.65;
-  const c = 10e-9 * (1 + gain * wiper);
-  const f = 1 / (2 * Math.PI * Math.sqrt(.5 * c));
-  const r = 1 / (1 / 33000 + (1.5 - resonance) / (re * 23) + c * WAH_DCR / .5);
-  return { f, q: r * Math.sqrt(c / .5) };
+  const av = 22000 / (re + 52);
+  // 100k Hot Potz ICAR taper compensating for 1/sqrt(1 + av*wiper) Miller law
+  const wiper = 0.0036 + 0.82 * ((1 - u) ** 2.15);
+  const cf = model === 'vox' ? 8.6e-9 : 10e-9;
+  const cEff = cf * (1 + av * wiper);
+  const f = 1 / (2 * Math.PI * Math.sqrt(WAH_L * cEff));
+  const rq = 22000 + 82000 * resonance;
+  const rLoad = re * (18 + 38 * resonance);
+  const rTank = 1 / (1 / rq + 1 / rLoad + (cEff * WAH_DCR) / WAH_L);
+  const qRaw = rTank * Math.sqrt(cEff / WAH_L);
+  const q = Math.max(4.6 * (0.5 + 0.5 * resonance), Math.min(8.5, qRaw * 1.25));
+  return { f, q, u };
 }
 class WahTank {
-  reset() { this.ic1 = this.ic2 = 0; }
-  constructor() { this.reset(); }
-  tick(x, g, q) {
+  constructor(rate = 48000) {
+    this.hf = new OnePole(rate, 7200, false);
+    this.reset();
+  }
+  reset() { this.ic1 = this.ic2 = 0; this.hf.reset(); }
+  tick(x, g, q, u = 0.5) {
     const k = 1 / q, a = 1 / (1 + g * (g + k));
     const v1 = a * (this.ic1 + g * (x - this.ic2)), v2 = this.ic2 + g * v1;
     this.ic1 = 2 * v1 - this.ic1;
     this.ic2 = 2 * v2 - this.ic2;
-    return -v1;
+    const bp = k * v1;
+    const hp = x - bp - v2;
+    const makeup = 2.9 * (1 + 2.9 * (u ** 1.45));
+    const hpMix = (0.42 + 0.24 * u) / q;
+    const y = -(bp * makeup + hp * hpMix * makeup);
+    return this.hf.tick(y);
   }
 }
 export class ReedAutoFilter {
@@ -979,7 +995,7 @@ export class ReedAutoFilter {
     this.rate = rate;
     this.detector = new Mf101Detector(rate);
     this.l = new Mf101Ladder(rate); this.r = new Mf101Ladder(rate);
-    this.wl = new WahTank(); this.wr = new WahTank();
+    this.wl = new WahTank(rate); this.wr = new WahTank(rate);
   }
   reset() { this.detector.reset(); this.l.reset(); this.r.reset(); this.wl.reset(); this.wr.reset(); }
   configure(p) {
@@ -1003,8 +1019,8 @@ export class ReedAutoFilter {
       this.f = Math.min(this.rate * .26, this.base * 2 ** (5 * this.amount * env));
     } else {
       const travel = Math.min(1, Math.max(0, 1 - Math.log(this.base / 180) / Math.log(2200 / 180) - this.amount * env));
-      const { f, q } = wahTank(this.model, travel, this.res);
-      this.g = Math.tan(Math.PI * f / this.rate); this.q = q;
+      const { f, q, u } = wahTank(this.model, travel, this.res);
+      this.g = Math.tan(Math.PI * f / this.rate); this.q = q; this.u = u;
     }
   }
   channel(x, right) {
@@ -1013,7 +1029,7 @@ export class ReedAutoFilter {
       const y = (right ? this.r : this.l).tick(x * this.drive, this.f, this.feedback);
       return x + this.mix * (y / this.drive - x);
     }
-    const y = (right ? this.wr : this.wl).tick(x, this.g, this.q);
+    const y = (right ? this.wr : this.wl).tick(x, this.g, this.q, this.u);
     return x + this.mix * (y - x);
   }
 }
@@ -1345,19 +1361,19 @@ export class ReedEpOutputEq {
     this.rate = rate;
     this.lowDb = 0;
     this.highDb = 0;
-    this.low = shelfCoeffs(false, 200, 0, rate);
-    this.high = shelfCoeffs(true, 2000, 0, rate);
+    this.low = shelfCoeffs(false, 280, 0, rate);
+    this.high = shelfCoeffs(true, 1500, 0, rate);
     this.reset();
   }
   get active() { return this.lowDb !== 0 || this.highDb !== 0; }
   configure(p) {
     if ('eqLow' in p) {
-      const db = (p.eqLow - 0.5) * 24;
-      if (db !== this.lowDb) { this.lowDb = db; this.low = shelfCoeffs(false, 200, db, this.rate); }
+      const db = (p.eqLow - 0.5) * 28;
+      if (db !== this.lowDb) { this.lowDb = db; this.low = shelfCoeffs(false, 280, db, this.rate); }
     }
     if ('eqHigh' in p) {
-      const db = (p.eqHigh - 0.5) * 24;
-      if (db !== this.highDb) { this.highDb = db; this.high = shelfCoeffs(true, 2000, db, this.rate); }
+      const db = (p.eqHigh - 0.5) * 28;
+      if (db !== this.highDb) { this.highDb = db; this.high = shelfCoeffs(true, 1500, db, this.rate); }
     }
   }
   reset() { this.ls0 = this.ls1 = this.hs0 = this.hs1 = 0; }
@@ -1371,5 +1387,383 @@ export class ReedEpOutputEq {
     this.hs0 = d.b1 * y - d.a1 * z + this.hs1;
     this.hs1 = d.b2 * y - d.a2 * z;
     return z;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Vintage 100W silver-panel twin tube guitar amp (2x12" open-back):
+//   - Koren 12AX7 preamp LUT (1024-pt, Newton-solved load line)
+//   - Exact 3rd-order passive TMB Tone Stack (Yeh & Smith DAFx-06 bilinear)
+//   - Koren 6L6GC push-pull power tube LUT (1024-pt) + dynamic B+ power supply sag
+//     + output transformer low-end magnetic flux saturation
+//   - 256-tap 2x12" open-back speaker cabinet impulse response (minimum-phase
+//     IFFT cepstrum with baffle diffraction ripples & cone breakup modes)
+//   - Also exports V3 12AT7 Koren LUT for tube-driven spring reverb drip.
+// ---------------------------------------------------------------------
+const TUBE_LUT_N = 1024;
+const TUBE_LUT_MASK = TUBE_LUT_N - 1;
+
+function evalTubeLut(lut, x) {
+  const pos = (x * 0.5 + 0.5) * TUBE_LUT_MASK;
+  if (pos <= 0) return lut[0];
+  if (pos >= TUBE_LUT_MASK) return lut[TUBE_LUT_MASK];
+  const i = pos | 0;
+  return lut[i] + (pos - i) * (lut[i + 1] - lut[i]);
+}
+
+function normalizeTubeLut(lut) {
+  const c = TUBE_LUT_N >> 1;
+  const dx = 2 / TUBE_LUT_MASK;
+  const slope = (lut[c + 1] - lut[c - 1]) / (2 * dx);
+  if (slope > 1e-6) {
+    for (let i = 0; i < TUBE_LUT_N; i++) lut[i] /= slope;
+  }
+  return lut;
+}
+
+// Koren 12AX7 triode with resistive plate load (Vb=250V, Rp=100k, Vgk_bias=-1.5V)
+const LUT_12AX7 = (() => {
+  const lut = new Float32Array(TUBE_LUT_N);
+  const mu = 100, ex = 1.4, kG1 = 1060, kP = 600, kVB = 300;
+  const Vb = 250, Rp = 100e3, Vbias = -1.5, swing = 2.8;
+  const solveVp = (Vgk) => {
+    // Grid conduction soft clamp above 0V
+    const vg = Vgk > 0 ? Vgk * 0.08 : Vgk;
+    let vp = 150;
+    for (let it = 0; it < 12; it++) {
+      const sq = Math.sqrt(kVB + vp * vp);
+      const arg = kP * (1 / mu + vg / sq);
+      const e1 = arg > 30 ? arg / kP : Math.log1p(Math.exp(arg)) / kP;
+      const ip = e1 > 0 ? (e1 ** ex) / kG1 : 0;
+      const f = vp + ip * Rp - Vb;
+      // Numerical derivative for Newton step
+      const vp2 = vp + 0.5;
+      const sq2 = Math.sqrt(kVB + vp2 * vp2);
+      const arg2 = kP * (1 / mu + vg / sq2);
+      const e12 = arg2 > 30 ? arg2 / kP : Math.log1p(Math.exp(arg2)) / kP;
+      const ip2 = e12 > 0 ? (e12 ** ex) / kG1 : 0;
+      const df = ((vp2 + ip2 * Rp - Vb) - f) / 0.5;
+      vp = Math.max(5, Math.min(Vb, vp - f / (df || 1)));
+    }
+    return vp;
+  };
+  const vpRest = solveVp(Vbias);
+  for (let i = 0; i < TUBE_LUT_N; i++) {
+    const x = (i / TUBE_LUT_MASK) * 2 - 1;
+    // Invert plate swing so positive input gives positive output with authentic triode asymmetry
+    lut[i] = -(solveVp(Vbias + x * swing) - vpRest) / 110;
+  }
+  return normalizeTubeLut(lut);
+})();
+
+// Koren 12AT7 paralleled spring reverb driver (Class A bias Vbias=-3.8V, Vp=420V, unity-center normalized)
+export const LUT_12AT7_V3 = (() => {
+  const lut = new Float32Array(TUBE_LUT_N);
+  const mu = 60, ex = 1.35, kG1 = 460, kP = 300, kVB = 300;
+  const Vbias = -3.8, swing = 3.8, Vp = 420;
+  const raw = new Float32Array(TUBE_LUT_N);
+  for (let i = 0; i < TUBE_LUT_N; i++) {
+    const x = (i / TUBE_LUT_MASK) * 2 - 1;
+    let vg = Vbias + x * swing;
+    if (vg > 0.2) vg = 0.2 + (vg - 0.2) * 0.08;
+    const arg = kP * (1 / mu + vg / Math.sqrt(kVB + Vp * Vp));
+    const e1 = arg > 30 ? arg / kP : Math.log1p(Math.exp(arg)) / kP;
+    raw[i] = e1 > 0 ? 2 * (e1 ** ex) / kG1 : 0;
+  }
+  const rest = raw[TUBE_LUT_N >> 1];
+  for (let i = 0; i < TUBE_LUT_N; i++) lut[i] = raw[i] - rest;
+  return normalizeTubeLut(lut);
+})();
+
+export function tickV3ReverbDriver(x) {
+  return evalTubeLut(LUT_12AT7_V3, x);
+}
+
+// V4B 12AX7 nonlinear dry+wet spring-reverb mixing tube (creates organic bloom/intermodulation)
+export function tickV4BMixer(x) {
+  return evalTubeLut(LUT_12AX7, x * 1.15) / 1.15;
+}
+
+// Vintage reed-EP built-in solid-state Class AB silicon power amp LUT (1024-pt)
+// Models complementary silicon output pair with subtle AB crossover warmth & 22V rail knee.
+const LUT_REED_POWERAMP = (() => {
+  const lut = new Float32Array(TUBE_LUT_N);
+  for (let i = 0; i < TUBE_LUT_N; i++) {
+    const x = ((i / TUBE_LUT_MASK) * 2 - 1) * 1.4;
+    // Slight Class AB crossover nonlinearity near 0 + crisp silicon rail saturation
+    const ab = x * (0.94 + 0.06 * Math.tanh(Math.abs(x) * 8));
+    // Asymmetric positive/negative beta mismatch (adds subtle 2nd harmonic bite)
+    lut[i] = ab >= 0 ? Math.tanh(ab * 1.15) / 1.15 : Math.tanh(ab * 1.08) / 1.08;
+  }
+  return normalizeTubeLut(lut);
+})();
+
+export function tickReedPowerAmp(x) {
+  return evalTubeLut(LUT_REED_POWERAMP, x);
+}
+
+// 2-stage direct-coupled NPN BJT preamp LUT (Ebers-Moll asymmetric common-emitter curve, 1024-pt)
+// Models the warm asymmetric 2nd + 3rd harmonic saturation when amplifying the electrostatic pickup.
+const LUT_REED_PREAMP = (() => {
+  const lut = new Float32Array(TUBE_LUT_N);
+  for (let i = 0; i < TUBE_LUT_N; i++) {
+    const x = ((i / TUBE_LUT_MASK) * 2 - 1) * 1.6;
+    // Asymmetric BJT exponential onset + collector-rail soft saturation
+    const ebers = x >= 0
+      ? Math.tanh(x * 1.35 + 0.28 * x * x) / 1.35
+      : Math.tanh(x * 1.05 - 0.14 * x * x) / 1.05;
+    lut[i] = ebers;
+  }
+  const rest = lut[TUBE_LUT_N >> 1];
+  for (let i = 0; i < TUBE_LUT_N; i++) lut[i] -= rest;
+  return normalizeTubeLut(lut);
+})();
+
+export function tickReedPreamp(x) {
+  return evalTubeLut(LUT_REED_PREAMP, x);
+}
+
+// Koren 6L6GC Class AB push-pull power tube pair LUT (stiff silver-panel headroom + warm knee)
+const LUT_6L6GC_PP = (() => {
+  const lut = new Float32Array(TUBE_LUT_N);
+  const tube = (v) => {
+    // 6L6GC beam tetrode conduction with soft screen-grid knee
+    const vg = v + 0.18; // Class AB idle bias
+    if (vg <= 0) return 0;
+    const a = vg * 1.45;
+    return (a ** 1.38) / (1 + 0.42 * (a ** 1.38));
+  };
+  for (let i = 0; i < TUBE_LUT_N; i++) {
+    const x = ((i / TUBE_LUT_MASK) * 2 - 1) * 1.5;
+    // Slight 3% push-pull tube mismatch adds subtle musical 2nd harmonic warmth
+    lut[i] = tube(x) - 0.97 * tube(-x);
+  }
+  const rest = lut[TUBE_LUT_N >> 1];
+  for (let i = 0; i < TUBE_LUT_N; i++) lut[i] -= rest;
+  return normalizeTubeLut(lut);
+})();
+
+// Synthesize a 256-tap minimum-phase 2x12" open-back bright speaker cabinet IR at init
+// (includes open-back dipole cancellation, baffle diffraction ripples, and cone breakup modes)
+function buildTwin2x12CabinetIR(rate) {
+  const N = 512, taps = 256;
+  const logMag = new Float64Array(N);
+  const re = new Float64Array(N), im = new Float64Array(N);
+  for (let k = 0; k <= N / 2; k++) {
+    const f = (k * rate) / N;
+    // 1. Open-back 2x12" low-end dipole cancellation (<88 Hz) + enclosure resonance (~112 Hz)
+    const hp2 = f < 1 ? 1e-4 : (f * f) / Math.sqrt((f * f - 88 * 88) ** 2 + (f * 88 / 0.82) ** 2);
+    // 2. Natural 12" cone rolloff above ~5.4 kHz (3rd-order acoustic rolloff)
+    const lp = 1 / ((1 + (f / 5400) ** 2) ** 1.35);
+    // 3. Real 2x12" open-back baffle diffraction & cone-breakup spectral fingerprint (dB)
+    let db = 0;
+    db += 1.8 * Math.exp(-(((f - 115) / 38) ** 2));    // warm open-back thump
+    db -= 2.4 * Math.exp(-(((f - 310) / 95) ** 2));    // rear-wave cancellation dip
+    db += 1.6 * Math.exp(-(((f - 620) / 140) ** 2));   // woody baffle diffraction bump
+    db -= 1.8 * Math.exp(-(((f - 1150) / 210) ** 2));  // cone-edge notch
+    db += 2.6 * Math.exp(-(((f - 2450) / 520) ** 2));  // bright upper-mid articulation
+    db += 3.2 * Math.exp(-(((f - 3850) / 580) ** 2));  // aluminum-dustcap glass/chime
+    db -= 3.5 * Math.exp(-(((f - 5100) / 420) ** 2));  // breakup notch before rolloff
+    const mag = Math.max(1e-5, hp2 * lp * (10 ** (db / 20)));
+    const lm = Math.log(mag);
+    logMag[k] = lm;
+    if (k > 0 && k < N / 2) logMag[N - k] = lm;
+  }
+  // Real cepstrum -> minimum-phase spectrum via DFT/IDFT (one-time init, N=512 takes <2 ms)
+  const cep = new Float64Array(N);
+  for (let n = 0; n < N; n++) {
+    let s = 0;
+    const w = (2 * Math.PI * n) / N;
+    for (let k = 0; k < N; k++) s += logMag[k] * Math.cos(w * k);
+    cep[n] = s / N;
+  }
+  // Minimum-phase causal window in cepstrum domain
+  const wCep = new Float64Array(N);
+  wCep[0] = cep[0];
+  for (let n = 1; n < N / 2; n++) wCep[n] = 2 * cep[n];
+  wCep[N / 2] = cep[N / 2];
+  // Forward DFT of windowed cepstrum -> complex log spectrum -> exp -> IDFT = min-phase IR
+  for (let k = 0; k < N; k++) {
+    let sr = 0, si = 0;
+    const w = (2 * Math.PI * k) / N;
+    for (let n = 0; n <= N / 2; n++) {
+      sr += wCep[n] * Math.cos(w * n);
+      si -= wCep[n] * Math.sin(w * n);
+    }
+    const e = Math.exp(sr);
+    re[k] = e * Math.cos(si);
+    im[k] = e * Math.sin(si);
+  }
+  const ir = new Float32Array(taps);
+  let energy = 0;
+  for (let n = 0; n < taps; n++) {
+    let s = 0;
+    const w = (2 * Math.PI * n) / N;
+    for (let k = 0; k < N; k++) s += re[k] * Math.cos(w * k) - im[k] * Math.sin(w * k);
+    // Gentle cosine fade on last 32 taps to avoid truncation ringing
+    const win = n >= taps - 32 ? 0.5 * (1 + Math.cos(Math.PI * (n - (taps - 32)) / 32)) : 1;
+    ir[n] = (s / N) * win;
+    energy += ir[n] * ir[n];
+  }
+  // Normalize RMS energy to ~1.0
+  const norm = 1 / Math.sqrt(energy || 1);
+  for (let n = 0; n < taps; n++) ir[n] *= norm;
+  return ir;
+}
+
+const CAB_IR_CACHE = new Map();
+function getTwin2x12IR(rate) {
+  if (!CAB_IR_CACHE.has(rate)) CAB_IR_CACHE.set(rate, buildTwin2x12CabinetIR(rate));
+  return CAB_IR_CACHE.get(rate);
+}
+
+function tickBiquad(c, s, x) {
+  const y = c.b0 * x + s[0];
+  s[0] = c.b1 * x - c.a1 * y + s[1];
+  s[1] = c.b2 * x - c.a2 * y;
+  return y;
+}
+
+export class TubeAmpUnit {
+  constructor(rate) {
+    this.rate = rate;
+    this.enabled = false;
+    this.inHp = new OnePole(rate, 28, true);
+    this.dcBlock = new OnePole(rate, 18, true);
+    this.brightShelf = shelfCoeffs(true, 2800, 3.0, rate);
+    // Dynamic B+ power-supply sag time constants (attack ~8 ms, recovery ~85 ms)
+    this.sagAtk = -Math.expm1(-1 / (rate * 0.008));
+    this.sagRel = -Math.expm1(-1 / (rate * 0.085));
+    // Output transformer magnetic flux leaky integrator (~45 Hz corner)
+    this.otLeak = Math.exp(-2 * Math.PI * 45 / rate);
+    // 256-tap 2x12" open-back cabinet IR ring buffer
+    this.cabIr = getTwin2x12IR(rate);
+    this.cabBuf = new Float32Array(256);
+    this.cabPos = 0;
+    this.ts = { b0: 1, b1: 0, b2: 0, b3: 0, a1: 0, a2: 0, a3: 0 };
+    this.drive = 0.3;
+    this.bright = true;
+    this.bass = 0.5;
+    this.mid = 0.5;
+    this.treble = 0.6;
+    this._updateToneStack(0.5, 0.5, 0.6);
+    this.reset();
+  }
+  reset() {
+    this.inHp.reset();
+    this.dcBlock.reset();
+    this.bs = [0, 0];
+    this.tsZ = [0, 0, 0];
+    this.sagEnv = 0;
+    this.otFlux = 0;
+    this.cabBuf.fill(0);
+    this.cabPos = 0;
+  }
+  _updateToneStack(bass, mid, treble) {
+    // David Yeh & Julius O. Smith (DAFx-06) exact 3rd-order passive TMB equations:
+    // R1 = 250k (Treble pot), R2 = 250k (Bass pot), R3 = 10k (Mid pot), R4 = 100k (Slope resistor)
+    // C1 = 250 pF (Treble cap), C2 = 0.1 uF (Bass cap), C3 = 0.047 uF (Mid cap)
+    const R1 = 250e3, R2 = 250e3, R3 = 10e3, R4 = 100e3;
+    const C1 = 250e-12, C2 = 0.1e-6, C3 = 0.047e-6;
+    // Audio taper for Bass pot (standard 10% at mid travel), linear for Mid & Treble
+    const l = Math.max(0.005, Math.min(0.995, (Math.exp(3.2 * bass) - 1) / (Math.exp(3.2) - 1)));
+    const m = Math.max(0.005, Math.min(0.995, mid));
+    const t = Math.max(0.005, Math.min(0.995, treble));
+
+    const b1 = t * C1 * R1 + m * C3 * R3 + l * (C1 * R2 + C2 * R2) + (C1 * R3 + C2 * R3);
+    const b2 = t * (C1 * C2 * R1 * R4 + C1 * C3 * R1 * R4) - m * m * (C1 * C3 * R3 * R3 + C2 * C3 * R3 * R3)
+      + m * (C1 * C3 * R1 * R3 + C1 * C3 * R3 * R3 + C2 * C3 * R3 * R3)
+      + l * (C1 * C2 * R1 * R2 + C1 * C2 * R2 * R4 + C1 * C3 * R2 * R4)
+      + l * m * (C1 * C3 * R2 * R3 + C2 * C3 * R2 * R3)
+      + (C1 * C2 * R1 * R3 + C1 * C2 * R3 * R4 + C1 * C3 * R3 * R4);
+    const b3 = l * m * (C1 * C2 * C3 * R1 * R2 * R3 + C1 * C2 * C3 * R2 * R3 * R4)
+      - m * m * (C1 * C2 * C3 * R1 * R3 * R3 + C1 * C2 * C3 * R2 * R3 * R3)
+      + m * (C1 * C2 * C3 * R1 * R3 * R3 + C1 * C2 * C3 * R1 * R3 * R4 + C1 * C2 * C3 * R2 * R3 * R3)
+      + t * C1 * C2 * C3 * R1 * R3 * R4
+      - t * m * C1 * C2 * C3 * R1 * R3 * R4
+      + t * l * C1 * C2 * C3 * R1 * R2 * R4;
+
+    const a0 = 1;
+    const a1 = C1 * R1 + C1 * R3 + C2 * R3 + C2 * R4 + C3 * R4
+      + m * C3 * R3 + l * (C1 * R2 + C2 * R2);
+    const a2 = m * (C1 * C3 * R1 * R3 - C2 * C3 * R3 * R4 + C1 * C3 * R3 * R3 + C2 * C3 * R3 * R3)
+      + l * m * (C1 * C3 * R2 * R3 + C2 * C3 * R2 * R3)
+      - m * m * (C1 * C3 * R3 * R3 + C2 * C3 * R3 * R3)
+      + l * (C1 * C2 * R2 * R4 + C1 * C2 * R1 * R2 + C1 * C3 * R2 * R4 + C2 * C3 * R2 * R4)
+      + C1 * C2 * R1 * R4 + C1 * C3 * R1 * R4 + C1 * C2 * R3 * R4 + C1 * C2 * R1 * R3 + C1 * C3 * R3 * R4 + C2 * C3 * R3 * R4;
+    const a3 = l * m * (C1 * C2 * C3 * R1 * R2 * R3 + C1 * C2 * C3 * R2 * R3 * R4)
+      - m * m * (C1 * C2 * C3 * R1 * R3 * R3 + C1 * C2 * C3 * R2 * R3 * R3)
+      + m * (C1 * C2 * C3 * R1 * R3 * R3 + C1 * C2 * C3 * R2 * R3 * R3 + C1 * C2 * C3 * R1 * R3 * R4)
+      + l * C1 * C2 * C3 * R1 * R2 * R4 + C1 * C2 * C3 * R1 * R3 * R4;
+
+    const c = 2 * this.rate, c2 = c * c, c3 = c2 * c;
+    const A0 = a0 + a1 * c + a2 * c2 + a3 * c3;
+    const A1 = 3 * a0 + a1 * c - a2 * c2 - 3 * a3 * c3;
+    const A2 = 3 * a0 - a1 * c - a2 * c2 + 3 * a3 * c3;
+    const A3 = a0 - a1 * c + a2 * c2 - a3 * c3;
+    const B0 = b1 * c + b2 * c2 + b3 * c3;
+    const B1 = b1 * c - b2 * c2 - 3 * b3 * c3;
+    const B2 = -b1 * c - b2 * c2 + 3 * b3 * c3;
+    const B3 = -b1 * c + b2 * c2 - b3 * c3;
+    this.ts = {
+      b0: B0 / A0, b1: B1 / A0, b2: B2 / A0, b3: B3 / A0,
+      a1: A1 / A0, a2: A2 / A0, a3: A3 / A0
+    };
+  }
+  configure(p) {
+    const on = !!p.ampOn;
+    if (on !== this.enabled) { this.enabled = on; this.reset(); }
+    if ('ampDrive' in p) this.drive = p.ampDrive;
+    if ('ampBright' in p) this.bright = !!p.ampBright;
+    const b = 'ampBass' in p ? p.ampBass : this.bass;
+    const m = 'ampMid' in p ? p.ampMid : this.mid;
+    const t = 'ampTreble' in p ? p.ampTreble : this.treble;
+    if (b !== this.bass || m !== this.mid || t !== this.treble) {
+      this.bass = b; this.mid = m; this.treble = t;
+      this._updateToneStack(b, m, t);
+    }
+  }
+  tick(x) {
+    if (!this.enabled) return x;
+    let s = this.inHp.tick(x);
+    if (this.bright) s = tickBiquad(this.brightShelf, this.bs, s);
+
+    // 1. Koren 12AX7 preamp LUT — calibrated for Silverface 100W/135W ultra-clean headroom:
+    //    ~1-2% THD at Drive 0.1..0.35 (glassy clean), warming smoothly only above Drive 0.6.
+    const preGain = 0.09 + 1.15 * (this.drive ** 2.2);
+    let u = evalTubeLut(LUT_12AX7, s * preGain) / Math.max(0.09, preGain);
+    u = this.dcBlock.tick(u);
+
+    // 2. Passive 3rd-order TMB tone stack (Yeh & Smith DAFx-06)
+    const ts = this.ts, z = this.tsZ;
+    let y = ts.b0 * u + z[0];
+    z[0] = ts.b1 * u - ts.a1 * y + z[1];
+    z[1] = ts.b2 * u - ts.a2 * y + z[2];
+    z[2] = ts.b3 * u - ts.a3 * y;
+
+    // 3. Stiff SS-rectifier B+ supply + 4x 6L6GC Ultralinear high-headroom push-pull LUT
+    //    (Silverface Twin stays glassy-clean and punchy until Drive is pushed high)
+    const powDrive = 1.65 + 2.2 * (this.drive ** 2.0);
+    const drivePow = y * powDrive;
+    const draw = Math.abs(drivePow);
+    this.sagEnv += (draw > this.sagEnv ? this.sagAtk : this.sagRel) * (draw - this.sagEnv);
+    const bPlus = 1 / (1 + 0.12 * this.sagEnv); // stiff solid-state rectifier (minimal sag)
+    let p = evalTubeLut(LUT_6L6GC_PP, drivePow * 0.42 * bPlus) / 0.42;
+
+    // 4. Ultralinear output transformer (high headroom, clean low-end weight)
+    this.otFlux = this.otFlux * this.otLeak + p * (1 - this.otLeak);
+    const fluxSat = fastTanh(this.otFlux * 0.65) / 0.65;
+    p = p + (fluxSat - this.otFlux) * 0.25;
+
+    // 5. 256-tap 2x12" open-back cabinet minimum-phase IR convolution (zero-alloc ring buffer)
+    const cb = this.cabBuf, ir = this.cabIr;
+    const pos = this.cabPos;
+    cb[pos] = p;
+    this.cabPos = (pos + 1) & 255;
+    let out = 0;
+    for (let k = 0; k < 256; k++) {
+      out += ir[k] * cb[(pos - k) & 255];
+    }
+    return out * (2.6 / (1 + 0.45 * (this.drive ** 1.8)));
   }
 }

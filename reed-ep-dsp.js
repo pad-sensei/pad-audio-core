@@ -61,6 +61,12 @@ export const REED_EP_PARAMS = Object.freeze({
   echoStereo: ['Echo Stereo', false],
   eqLow: ['EQ Low', 0.5, 0, 1, 0.01, 'knob'],
   eqHigh: ['EQ High', 0.5, 0, 1, 0.01, 'knob'],
+  ampOn: ['Tube Amp', false],
+  ampDrive: ['Amp Drive', 0.30, 0, 1, 0.01, 'knob'],
+  ampBright: ['Amp Bright', true],
+  ampBass: ['Amp Bass', 0.50, 0, 1, 0.01, 'knob'],
+  ampMid: ['Amp Mid', 0.50, 0, 1, 0.01, 'knob'],
+  ampTreble: ['Amp Treble', 0.60, 0, 1, 0.01, 'knob'],
 });
 export const REED_EP_DEFAULTS = Object.freeze(Object.fromEntries(
   Object.entries(REED_EP_PARAMS).map(([key, [, value]]) => [key, value])));
@@ -69,11 +75,18 @@ export const REED_EP_DEFAULTS = Object.freeze(Object.fromEntries(
 // independent module, shared with any other engine in
 // pad-audio-core; it is imported here for this engine's use and
 // re-exported so existing consumers of this file keep working.
-import { OnePole, ReedEpEffects, ReedEpOutputEq } from './effects-chain.js';
-export { jfetChannelResistance, Phase90Phaser, Ce1Chorus, Dbx160Compressor, ReedEpEffects, ReedEpOutputEq } from './effects-chain.js';
+import { OnePole, ReedEpEffects, ReedEpOutputEq, TubeAmpUnit, tickV3ReverbDriver, tickV4BMixer, tickReedPowerAmp, tickReedPreamp } from './effects-chain.js';
+export { jfetChannelResistance, Phase90Phaser, Ce1Chorus, Dbx160Compressor, ReedEpEffects, ReedEpOutputEq, TubeAmpUnit } from './effects-chain.js';
 const TABLE_LAST = 2048;
 const softEdge = y => 0.08 * Math.log1p(Math.exp(y / 0.08));
 const overlap = z => softEdge(z + 0.7) - softEdge(z) - softEdge(z - 0.3) + softEdge(z - 1);
+// Asymmetric 2D electrostatic comb-slot capacitance C(z) + 1/d proximity law
+function pickup2D(z, reg) {
+  const w = 0.42 - 0.07 * reg;
+  const slot = 1 / Math.pow(1 + ((z - 0.18) / w) ** 2, 0.85);
+  const prox = 0.20 / Math.max(0.26, 1.0 - 0.36 * Math.max(-1.8, Math.min(1.6, z)));
+  return (slot + prox) * 0.72;
+}
 
 // 203720-S-3: R17 board trim and R18 limit LED current, independently
 // of the front-panel 50k pot. The LED anode faces the +15 V rail.
@@ -193,6 +206,7 @@ export class ReedEpTremolo {
 // At constant hammer impulse, A = J/(m_eff*ω) ∝ f⁻¹/². The short
 // quadratic splice starts at MIDI 73 and preserves the legacy low keys.
 function trebleDisplacement(midi) {
+  if (midi < 64) return 1 + 0.85 * ((64 - midi) / 31);
   const n = midi - 72;
   if (n <= 0) return 1;
   const excess = n < 4 ? n * n / 8 : n - 2;
@@ -223,22 +237,19 @@ const ELEC = {
   cPlate: 240e-12,   // total rest plate capacitance incl. strays (LOW confidence)
   rFeed: 1e6,        // R-2: polarizing feed; Johnson current source at A
   rSeries: 22e3,     // R-1: plate -> base; series Johnson voltage
-  rBase: 470e3,      // R-3: base load; Johnson current source at B
+  rBase: 150e3,      // R-3 (470k) || TR-1 input impedance (~220k) -> ~2.3 kHz pickup HPF
   cBase: 220e-12,    // C-2 at the base node
   iBase: 0.165e-6,   // TR-1 base current (hardware DC anchors) -> shot noise at B
   bandHz: 17000,     // preamp closed-loop bandwidth
-  rippleMax: 20e-3,  // Vp ripple peak at Elec Hum = 1 (assumed; the HV
-                     // filter's series resistors are not documented)
+  rippleMax: 5e-3,   // Vp ripple peak at Elec Hum = 1 (calibrated for NODE_SCALE=22.5)
 };
-// Calibrated so node mode matches the legacy block's output RMS on the
-// C6 v65 body (fundamental near 1 kHz) at equal Level. Set by measurement
-// against build v5; see tuner-work/wurli-electrics-result.md.
-const NODE_SCALE = 9.6233;
+const NODE_SCALE = 22.5;
 
 export class ReedEpElectrics {
   constructor(rate) {
     this.rate = rate;
     this.band = new OnePole(rate, ELEC.bandHz, false);
+    this.dcBlock = new OnePole(rate, 22, true);
     this.seed = 987654321;
     this.reset();
   }
@@ -247,6 +258,7 @@ export class ReedEpElectrics {
     this.cPrev = ELEC.cPlate; this.vpPrev = ELEC.vp;
     this.phase = 0;
     this.band.reset();
+    this.dcBlock.reset();
   }
   gauss() {
     let x = 0;
@@ -286,7 +298,10 @@ export class ReedEpElectrics {
     this.u = (rhsA * g22 + rhsB * g12) / det;
     this.w = (g11 * rhsB + g12 * rhsA) / det;
     this.cPrev = cA; this.vpPrev = vp;
-    return this.band.tick(this.w) * NODE_SCALE * level;
+    const rawPre = this.band.tick(this.w) * NODE_SCALE;
+    const preDrive = 0.50;
+    const sat = this.dcBlock.tick(tickReedPreamp(rawPre * preDrive) / preDrive);
+    return sat * level;
   }
 }
 
@@ -625,10 +640,15 @@ class ReedEpSpring {
     this.rate = fs;
     // Set by ReedEpDSP.setParams: restores the level-1 send point.
     this.sendScale = 1;
-    // RC one-pole send HPF, AB763 318 Hz (the calibration chain's
-    // filter form; the MK1 port used a bilinear one-pole here).
+    // Stage 1 (send): 318 Hz HPF. Stage 2 (return): 750 Hz HPF + 1.9 kHz metallic chime shelf.
     this.hpfA = 1 - Math.exp(-2 * Math.PI * 318 / fs);
     this.hpfLow = 0;
+    this.retHpfA = 1 - Math.exp(-2 * Math.PI * 750 / fs);
+    this.retLowL = 0;
+    this.retLowR = 0;
+    this.chimA = 1 - Math.exp(-2 * Math.PI * 1900 / fs);
+    this.chimLowL = 0;
+    this.chimLowR = 0;
     this.decay = REED_EP_DEFAULTS.reverbDecay;
     this.weights = springDecayWeights(this.decay);
     this.targets = this.weights.slice();
@@ -694,6 +714,10 @@ class ReedEpSpring {
 
   reset() {
     this.hpfLow = 0;
+    this.retLowL = 0;
+    this.retLowR = 0;
+    this.chimLowL = 0;
+    this.chimLowR = 0;
     this.inBuf.fill(0);
     this.inPos = 0;
     this.outPos = 0;
@@ -716,7 +740,8 @@ class ReedEpSpring {
     this.pristine = false;
     const s = x * this.sendScale;
     this.hpfLow += this.hpfA * (s - this.hpfLow);
-    this.inBuf[this.inPos] = s - this.hpfLow;
+    const hpSend = s - this.hpfLow;
+    this.inBuf[this.inPos] = tickV3ReverbDriver(hpSend * 0.85) / 0.85;
     if (this.rampPos < 1) {
       this.rampPos = Math.min(1, this.rampPos + this.rampStep);
       const t = this.rampPos;
@@ -726,7 +751,11 @@ class ReedEpSpring {
     const w = this.weights, pos = this.outPos;
     let acc = 0;
     for (let k = 0; k < w.length; k++) acc += w[k] * this.outBlocks[k][pos];
-    const wet = 0.5 * acc;
+    const rawWet = 0.5 * acc;
+    this.retLowL += this.retHpfA * (rawWet - this.retLowL);
+    const hpWet = rawWet - this.retLowL;
+    this.chimLowL += this.chimA * (hpWet - this.chimLowL);
+    const wet = hpWet * 0.85 + (hpWet - this.chimLowL) * 4.8;
     this.inPos++;
     this.outPos++;
     if (this.inPos === SPRING_BLOCK) {
@@ -748,7 +777,8 @@ class ReedEpSpring {
     this.pristine = false;
     const s = x * this.sendScale;
     this.hpfLow += this.hpfA * (s - this.hpfLow);
-    this.inBuf[this.inPos] = s - this.hpfLow;
+    const hpSend = s - this.hpfLow;
+    this.inBuf[this.inPos] = tickV3ReverbDriver(hpSend * 0.85) / 0.85;
     if (this.rampPos < 1) {
       this.rampPos = Math.min(1, this.rampPos + this.rampStep);
       const t = this.rampPos;
@@ -763,8 +793,14 @@ class ReedEpSpring {
     }
     // Use unity per calibrated spring: (A + B) / 2 matches the mono
     // return, which applies 0.5 to the pre-summed A+B kernel.
-    out[0] = left;
-    out[1] = right;
+    this.retLowL += this.retHpfA * (left - this.retLowL);
+    this.retLowR += this.retHpfA * (right - this.retLowR);
+    const hpL = left - this.retLowL;
+    const hpR = right - this.retLowR;
+    this.chimLowL += this.chimA * (hpL - this.chimLowL);
+    this.chimLowR += this.chimA * (hpR - this.chimLowR);
+    out[0] = hpL * 0.85 + (hpL - this.chimLowL) * 4.8;
+    out[1] = hpR * 0.85 + (hpR - this.chimLowR) * 4.8;
     this.inPos++;
     this.outPos++;
     if (this.inPos === SPRING_BLOCK) {
@@ -954,6 +990,12 @@ class CabinetEngine {
   }
 }
 
+function peakBiquad(freq, q, gainDb, rate) {
+  const w0 = 2 * Math.PI * freq / rate, cos = Math.cos(w0), alpha = Math.sin(w0) / (2 * q);
+  const A = 10 ** (gainDb / 40), a0 = 1 + alpha / A;
+  return { b0: (1 + alpha * A) / a0, b1: -2 * cos / a0, b2: (1 - alpha * A) / a0, a1: -2 * cos / a0, a2: (1 - alpha / A) / a0 };
+}
+
 export class ReedEpCabinet {
   constructor(rate) {
     this.rate = rate;
@@ -962,6 +1004,11 @@ export class ReedEpCabinet {
     this.inPos = 0;
     this.outPos = 0;
     this.outBlock = new Float32Array(SPRING_BLOCK);
+    // 4x8" paper-cone oval speaker breakup & lid-cavity presence voicing
+    this.dipC = peakBiquad(480, 1.0, -2.8, rate);
+    this.presC = peakBiquad(2600, 0.85, 6.8, rate);
+    this.airC = peakBiquad(4800, 0.9, 3.5, rate);
+    this.dipS = [0, 0]; this.presS = [0, 0]; this.airS = [0, 0];
   }
 
   // kernel: the 48 kHz cabinet IR as a Float32Array or a raw
@@ -984,21 +1031,32 @@ export class ReedEpCabinet {
     this.inPos = 0;
     this.outPos = 0;
     this.outBlock.fill(0);
+    this.dipS[0] = this.dipS[1] = 0;
+    this.presS[0] = this.presS[1] = 0;
+    this.airS[0] = this.airS[1] = 0;
     if (this.engine) this.engine.reset();
   }
 
   tick(x) {
-    if (!this.engine) return x;
-    this.inBuf[this.inPos] = x;
-    const y = this.outBlock[this.outPos];
-    this.inPos++;
-    this.outPos++;
-    if (this.inPos === SPRING_BLOCK) {
-      this.engine.processBlock(this.inBuf, this.outBlock);
-      this.inPos = 0;
-      this.outPos = 0;
+    let y = x;
+    if (this.engine) {
+      this.inBuf[this.inPos] = x;
+      y = this.outBlock[this.outPos];
+      this.inPos++;
+      this.outPos++;
+      if (this.inPos === SPRING_BLOCK) {
+        this.engine.processBlock(this.inBuf, this.outBlock);
+        this.inPos = 0;
+        this.outPos = 0;
+      }
     }
-    return y;
+    const c1 = this.dipC, s1 = this.dipS;
+    let z = c1.b0 * y + s1[0]; s1[0] = c1.b1 * y - c1.a1 * z + s1[1]; s1[1] = c1.b2 * y - c1.a2 * z;
+    const c2 = this.presC, s2 = this.presS;
+    let w = c2.b0 * z + s2[0]; s2[0] = c2.b1 * z - c2.a1 * w + s2[1]; s2[1] = c2.b2 * z - c2.a2 * w;
+    const c3 = this.airC, s3 = this.airS;
+    let out = c3.b0 * w + s3[0]; s3[0] = c3.b1 * w - c3.a1 * out + s3[1]; s3[1] = c3.b2 * w - c3.a2 * out;
+    return out;
   }
 }
 
@@ -1025,6 +1083,8 @@ export class ReedEpDSP {
     this.fxPair = new Float64Array(2); // scratch for effects.tickStereo
     this.outputEq = new ReedEpOutputEq(rate);
     this.outputEqR = new ReedEpOutputEq(rate);
+    this.tubeAmp = new TubeAmpUnit(rate);
+    this.tubeAmpR = new TubeAmpUnit(rate);
     this.spring = new ReedEpSpring(rate);
     if (springKernels) this.spring.setKernels(springKernels);
     if (springStereoKernels) this.setSpringStereoKernels(springStereoKernels.a, springStereoKernels.b);
@@ -1035,10 +1095,18 @@ export class ReedEpDSP {
     this.explicitLevel = false;
     this.keys = Array.from({ length: 64 }, (_, i) => {
       const n = i + 33;
-      const phase = 2 * Math.PI * reedFrequency(n) / rate;
+      const f1 = reedFrequency(n);
+      const phase = 2 * Math.PI * f1 / rate;
+      const baseDecay = -Math.max(3.0, 0.0052 * (f1 ** 1.12));
+      const tipShift = n < 52 ? 0.94 + 0.06 * ((n - 33) / 19) : 1.0;
+      const f2 = f1 * 6.267 * tipShift;
+      const hasM2 = f2 < rate * 0.44;
+      const phase2 = 2 * Math.PI * Math.min(rate * 0.44, f2) / rate;
+      const tau2Ms = 280 * Math.pow(110 / 280, (n - 33) / 63);
       const ms = n <= 60 ? 60 * 0.5 ** ((n - 33) / 27) : 30 * 0.4 ** ((n - 60) / 36);
       return { c: Math.cos(phase), s: Math.sin(phase),
-        baseDecay: -0.26 * Math.exp(0.049 * n), drive: trebleDisplacement(n), ms };
+        c2: Math.cos(phase2), s2: Math.sin(phase2), d2: Math.exp(-1000 / (tau2Ms * rate)), hasM2,
+        f1, f2, baseDecay, drive: trebleDisplacement(n), ms };
     });
     this.pedal = false;
     this.setParams({ ...(speaker === undefined ? {} : { speaker }), ...params });
@@ -1056,10 +1124,15 @@ export class ReedEpDSP {
     }
     if (next.bark !== prev.bark || next.pickupPos !== prev.pickupPos) {
       const { bark, pickupPos } = next;
-      const center = overlap(pickupPos);
-      this.pickup = Float64Array.from({ length: TABLE_LAST + 1 },
-        (_, i) => overlap(pickupPos + bark * (2 * i / TABLE_LAST - 1)) - center);
-      this.tableScale = TABLE_LAST / (2 * bark);
+      const span = 2.0 * bark;
+      this.pickupSpan = span;
+      this.pickupZones = [0, 0.33, 0.67, 1.0].map(reg => {
+        const center = pickup2D(pickupPos, reg);
+        return Float64Array.from({ length: TABLE_LAST + 1 },
+          (_, i) => pickup2D(pickupPos + span * (2 * i / TABLE_LAST - 1), reg) - center);
+      });
+      this.pickup = this.pickupZones[1];
+      this.tableScale = TABLE_LAST / (2 * span);
       this.floor = bark * 10 ** (-90 / 20);
     }
     if (next.decay !== prev.decay || next.release !== prev.release) {
@@ -1087,6 +1160,8 @@ export class ReedEpDSP {
     this.effects.configure(next);
     this.outputEq.configure(next);
     this.outputEqR.configure(next);
+    this.tubeAmp.configure(next);
+    this.tubeAmpR.configure(next);
   }
   // Host-supplied spring LUT kernels ([decay030, decay050, decay085, decay100],
   // 48 kHz Float32Arrays). May arrive after construction (worklet
@@ -1136,11 +1211,16 @@ export class ReedEpDSP {
       const k = this.keys[midi - 33];
       const amp = bark * (velFloor + (1 - velFloor) *
         ((Math.min(127, Math.max(1, velocity)) - 1) / 126) ** touch) * k.drive;
-      // Register-dependent felt-hammer contact onset ramp (~2.6 ms bass -> ~1.1 ms treble)
-      // eliminates the 0-ms step-function click through the 880 Hz electric HPF.
-      const onsetMs = 2.6 - 1.5 * ((midi - 33) / 63);
-      const onsetLen = Math.max(16, Math.round(this.rate * onsetMs / 1000));
-      Object.assign(slot, { active: true, midi, id, gain, amp, x: 0, y: amp, k, d: k.hold, up: false, fade: 0, onsetPos: 0, onsetLen });
+      // MK1-derived Hertz felt-hammer contact time + Hunt-Crossley faint bell mode + Air Drag
+      const velNorm = Math.max(0.08, (Math.min(127, Math.max(1, velocity)) - 1) / 126);
+      const baseTcMs = 3.4 * Math.pow(2.1 / 3.4, (midi - 33) / 63);
+      const onsetMs = Math.max(2.0, Math.min(5.2, baseTcMs * Math.pow(velNorm, -0.26)));
+      const onsetLen = Math.max(96, Math.round(this.rate * onsetMs / 1000));
+      const u2 = 2 * k.f2 * (onsetMs / 1000);
+      const hcEnv = u2 <= 1 ? 1 : 1 / Math.pow(u2, 2.35);
+      const amp2 = k.hasM2 ? amp * Math.min(0.0032, 0.0028 * Math.min(1, hcEnv * 14)) : 0;
+      const dragK = 0.85 / this.rate;
+      Object.assign(slot, { active: true, midi, id, gain, amp, x: 0, y: amp, x2: 0, y2: amp2, k, d: k.hold, dragK, up: false, fade: 0, onsetPos: 0, onsetLen });
     } else if (type === 'off') {
       for (const v of this.voices) if (v.active && v.id === id && !v.up) {
         v.up = true;
@@ -1161,30 +1241,40 @@ export class ReedEpDSP {
       this.effects.reset();
       this.outputEq.reset();
       this.outputEqR.reset();
+      this.tubeAmp.reset();
+      this.tubeAmpR.reset();
       this.spring.reset();
       this.reverbAmount = 0;
     }
   }
   tickVoice(v) {
-    let disp = v.x;
+    let disp = v.x + (v.x2 || 0);
     if (v.onsetPos < v.onsetLen) {
       const t = v.onsetPos / v.onsetLen;
       // Smooth raised-cosine felt contact ramp (0 -> 1)
       disp *= 0.5 - 0.5 * Math.cos(Math.PI * t);
       v.onsetPos++;
     }
-    const at = Math.max(0, Math.min(TABLE_LAST, (disp + this.params.bark) * this.tableScale));
+    const at = Math.max(0, Math.min(TABLE_LAST, (disp + (this.pickupSpan || this.params.bark)) * this.tableScale));
     const i = Math.min(TABLE_LAST - 1, at | 0);
-    const table = this.pickup;
+    const zone = Math.min(3, ((v.midi - 33) >> 4));
+    const table = this.pickupZones ? this.pickupZones[zone] : this.pickup;
     const gain = !this.explicitLevel && Number.isFinite(v.gain) ? v.gain : this.params.level;
     const raw = table[i] + (at - i) * (table[i + 1] - table[i]);
     v.lastRaw = raw;
     v.lastWeight = gain === 0 ? 0 : gain / (this.params.level || gain);
     const out = raw * gain;
     const x = v.x;
-    v.x = (x * v.k.c + v.y * v.k.s) * v.d;
-    v.y = (v.y * v.k.c - x * v.k.s) * v.d;
-    v.amp *= v.d;
+    const dEff = v.up ? v.d : v.d / (1 + v.dragK * v.amp);
+    v.x = (x * v.k.c + v.y * v.k.s) * dEff;
+    v.y = (v.y * v.k.c - x * v.k.s) * dEff;
+    if (v.y2 || v.x2) {
+      const x2 = v.x2;
+      v.x2 = (x2 * v.k.c2 + v.y2 * v.k.s2) * v.k.d2;
+      v.y2 = (v.y2 * v.k.c2 - x2 * v.k.s2) * v.k.d2;
+      if (Math.abs(v.x2) + Math.abs(v.y2) < 1e-7) { v.x2 = 0; v.y2 = 0; }
+    }
+    v.amp *= dEff;
     if (v.amp <= this.floor) v.active = false;
     return out;
   }
@@ -1211,12 +1301,13 @@ export class ReedEpDSP {
         : this.electric.tick(sum) * this.tremolo.tick();
       let line = electric;
       if (this.effects.active) line = this.effects.tick(line);
-      const dry = speaker ? this.cabinet.tick(line) : line;
+      if (this.tubeAmp.enabled) line = this.tubeAmp.tick(line);
+      const dry = speaker && !this.tubeAmp.enabled ? this.cabinet.tick(tickReedPowerAmp(line * 1.15) / 1.15) : line;
       let y;
       if (spring) {
         const step = this.reverbStep;
         this.reverbAmount += Math.max(-step, Math.min(step, reverbAmount - this.reverbAmount));
-        y = dry + this.reverbAmount * spring.tick(line);
+        y = tickV4BMixer(dry + this.reverbAmount * spring.tick(line));
       } else {
         y = dry;
       }
@@ -1273,15 +1364,19 @@ export class ReedEpDSP {
           lineR = pair[1];
         }
       }
-      const dryL = speaker ? this.cabinet.tick(lineL) : lineL;
-      const dryR = speaker ? this.cabinetR.tick(lineR) : lineR;
+      if (this.tubeAmp.enabled) {
+        lineL = this.tubeAmp.tick(lineL);
+        lineR = this.tubeAmpR.tick(lineR);
+      }
+      const dryL = speaker && !this.tubeAmp.enabled ? this.cabinet.tick(tickReedPowerAmp(lineL * 1.15) / 1.15) : lineL;
+      const dryR = speaker && !this.tubeAmp.enabled ? this.cabinetR.tick(tickReedPowerAmp(lineR * 1.15) / 1.15) : lineR;
       let yL, yR;
       if (spring) {
         const step = this.reverbStep;
         this.reverbAmount += Math.max(-step, Math.min(step, reverbAmount - this.reverbAmount));
         spring.tickStereo((lineL + lineR) * 0.5, this.springPair);
-        yL = dryL + this.reverbAmount * this.springPair[0];
-        yR = dryR + this.reverbAmount * this.springPair[1];
+        yL = tickV4BMixer(dryL + this.reverbAmount * this.springPair[0]);
+        yR = tickV4BMixer(dryR + this.reverbAmount * this.springPair[1]);
       } else {
         yL = dryL;
         yR = dryR;
